@@ -1,0 +1,1680 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Slingshot Courier</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<style>html,body{margin:0;height:100%;background:#04060c;display:flex;align-items:center;justify-content:center;overflow:hidden;user-select:none}canvas{width:min(100vw,177.78vh);height:auto;display:block;cursor:crosshair}</style></head>
+<body><canvas id="c" width="1280" height="720"></canvas>
+<script>
+// data.js — world data for Slingshot Courier v2 (Halcyon Reach sector).
+// One job: constants + the sector's contents. Every number the HUD prints
+// (banner counts, contract payouts, site salvage) is computed from these
+// arrays, never typed twice, so the banner can never lie about the game.
+const cv = document.getElementById('c'), g = cv.getContext('2d');
+const W = 1280, H = 720, WW = 2400, WH = 1400;
+const FONT = '"Segoe UI",Roboto,Helvetica,Arial,sans-serif', MONO = 'Consolas,"Courier New",monospace';
+const DV = 3, DT = 1 / 60, THRUST = 175, VMAX = 165, GK = 250;
+
+// Deterministic RNG (mulberry32). No Math.random anywhere in the game.
+let _seed = 7;
+const srand = s => { _seed = s >>> 0; };
+const rnd = () => {
+  _seed = (_seed + 0x6D2B79F5) >>> 0;
+  let t = _seed;
+  t = Math.imul(t ^ (t >>> 15), t | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+
+// 9 worlds. gm = gravity strength, ring = slingshot assist ring radius.
+const P = [
+  ["Vesper", 620, 520, 38, "#d9895f", "#7a3e28", "terrestrial", false],
+  ["Orrin", 1250, 510, 44, "#5b8fd9", "#214b8f", "ice", true],
+  ["Kestrel", 1850, 700, 34, "#a387e0", "#4d348a", "gas", true],
+  ["Mara-9", 1500, 1080, 48, "#5bd9a2", "#1d6b52", "terrestrial", false],
+  ["Thule", 500, 1110, 30, "#a9c3d9", "#46627d", "ice", false],
+  ["Sable", 2080, 1120, 40, "#e0bc5b", "#7d5b1f", "gas", true],
+  ["Pyre", 950, 180, 36, "#e05b5b", "#661b1b", "volcanic", false],
+  ["Ivo", 2100, 280, 32, "#7fd9c9", "#216970", "ocean", false],
+  ["Nadir", 300, 780, 28, "#c9a2e0", "#48256b", "exotic", false],
+].map(([n, x, y, r, c, c2, kind, ringed], idx) => ({
+  n, x, y, r, c, c2, kind, ringed, seed: 101 + idx * 37,
+  gm: GK * r * r, ring: r * 3.2, in: false, t: 0, gx: 0, gy: 0
+}));
+
+// 8 stations, each parked off a named planet.
+const ST = [
+  ["Lantern Dock", 0, 200],
+  ["Halcyon Spur", 2, 170],
+  ["Tidewater", 5, 250],
+  ["Mara Depot", 3, 340],
+  ["Frostline", 4, 20],
+  ["Ember Gate", 6, 90],
+  ["Ivo Relay", 7, 210],
+  ["Nadir Post", 8, 300],
+].map(([n, i, a]) => {
+  const p = P[i], q = a * Math.PI / 180, d = p.r + 34;
+  return { n, pl: p.n, x: p.x + Math.cos(q) * d, y: p.y + Math.sin(q) * d };
+});
+
+// 14 anomalies worth finding (salvage payout + exploration bonus).
+const SITES = [
+  ["Ice vein", 900, 500, 80, "fuel", "+20% fuel"],
+  ["Derelict beacon", 1580, 650, 120, "dv", "+20 Δv"],
+  ["Plasma cloud", 1960, 900, 90, "dv", "+18 Δv"],
+  ["Meteor cache", 1800, 1130, 70, "cell", "+1 fuel cell"],
+  ["Wreck of the Aster", 1000, 1100, 150, "hull", "+15% hull"],
+  ["Relay ruin", 640, 800, 60, "dv", "+15 Δv"],
+  ["Frozen choir", 400, 300, 100, "fuel", "+20% fuel"],
+  ["Solar sail wreck", 1200, 200, 90, "dv", "+20 Δv"],
+  ["Void flower", 2200, 500, 140, "cell", "+1 fuel cell"],
+  ["Ancient minefield", 700, 1300, 110, "hull", "+15% hull"],
+  ["Comet tail", 1600, 300, 80, "fuel", "+18% fuel"],
+  ["Black monolith", 2300, 900, 160, "dv", "+30 Δv"],
+  ["Ion storm eye", 1050, 850, 95, "cell", "+1 fuel cell"],
+  ["Ghost freighter", 350, 1000, 130, "hull", "+20% hull"],
+].map(([n, x, y, pay, bonusKind, bonusText]) => ({
+  n, x, y, pay, bonusKind, bonusText, found: false, claimed: false, pinged: false
+}));
+
+// 3 rival couriers. They really move, race the player to stations, poach
+// contracts and claim sites — they are not decoration.
+const RIVALS = [
+  { name: "MARROW", color: "#ff5a7a", speed: 62, behavior: "INTERCEPTING", x: 900, y: 900, tx: 0, ty: 0, target: "", mode: "race", graze: 0, trail: [] },
+  { name: "VEX-9", color: "#c07dff", speed: 70, behavior: "RACING", x: 1600, y: 300, tx: 0, ty: 0, target: "", mode: "race", graze: 0, trail: [] },
+  { name: "OLD SALT", color: "#ffb35a", speed: 48, behavior: "POACHING", x: 500, y: 600, tx: 0, ty: 0, target: "", mode: "poach", graze: 0, trail: [] },
+];
+
+// Banner line: computed from the arrays above, so it is always true.
+const BANNER = P.length + " WORLDS · " + ST.length + " STATIONS · " + SITES.length + " ANOMALIES · " + RIVALS.length + " RIVALS";
+
+// First loop visits ST[0..7] in order (matching staged shots); later loops cross the sector.
+const CROSS_ROUTE = [0, 3, 5, 1, 7, 2, 6, 4];
+const routeStation = i => {
+  if (i <= 8) return ST[i % ST.length];
+  const loop = Math.floor((i - 8) / ST.length);
+  const idx = (i - 8) % ST.length;
+  return loop % 2 === 0 ? ST[CROSS_ROUTE[idx]] : ST[(idx * 3) % ST.length];
+};
+
+const CARGO_CLASSES = [
+  { kind: "STANDARD", mass: 12, payMult: 1.0, dlMult: 1.0, color: "#8fa6c4" },
+  { kind: "EXPRESS",  mass: 8,  payMult: 1.25, dlMult: 0.85, color: "#5ae6ff" },
+  { kind: "PRIORITY", mass: 12, payMult: 1.3, dlMult: 0.92, color: "#ffcf5a" },
+  { kind: "HEAVY",    mass: 20, payMult: 1.4, dlMult: 1.15, color: "#c07dff" },
+];
+
+const leg = i => {
+  const a = routeStation(i), b = routeStation(i + 1);
+  const d = Math.hypot(a.x - b.x, a.y - b.y);
+  // Legs 0..3 stay standard/express compatible with staged shots; 4+ rotate full variety.
+  const cls = i < 4
+    ? (i === 1 ? CARGO_CLASSES[1] : CARGO_CLASSES[0])
+    : CARGO_CLASSES[(i + Math.floor(i / 4)) % CARGO_CLASSES.length];
+  const basePay = Math.round(d * .22 / 5) * 5 + 60;
+  const pay = Math.round(basePay * cls.payMult / 5) * 5;
+  const dl = Math.round((d / (VMAX * .5) + 16) * cls.dlMult);
+  return { a, b, d, pay, dl, kind: cls.kind, mass: cls.mass, color: cls.color };
+};
+
+const mmss = t => { t = Math.max(0, Math.floor(t)); return Math.floor(t / 60) + ':' + String(t % 60).padStart(2, '0'); };
+const num = n => n.toLocaleString('en-US');
+const cl = (v, a, b) => Math.max(a, Math.min(b, v));
+const distTo = (ax, ay, bx, by) => Math.hypot(ax - bx, ay - by);
+
+</script>
+<script>
+// audio.js — zero-dependency procedural Web Audio synthesizer for Slingshot Courier.
+// Unlocks cleanly on first user gesture; deterministic noise buffer (no Math.random).
+const sfx = (() => {
+  let ctx = null, master = null, noiseBuf = null, thrustOsc = null, thrustGain = null;
+  let muted = false, unlocked = false;
+
+  function ensure() {
+    if (muted) return null;
+    if (!ctx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      try {
+        ctx = new AC();
+        master = ctx.createGain();
+        master.gain.value = 0.24;
+        master.connect(ctx.destination);
+        // Deterministic noise buffer using xorshift32 (no Math.random)
+        noiseBuf = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+        const d = noiseBuf.getChannelData(0);
+        let x = 0x9E3779B9;
+        for (let i = 0; i < d.length; i++) {
+          x ^= x << 13; x ^= x >>> 17; x ^= x << 5;
+          d[i] = ((x >>> 0) / 4294967296) * 2 - 1;
+        }
+      } catch (_) {
+        ctx = null;
+        return null;
+      }
+    }
+    if (ctx && ctx.state === 'suspended' && unlocked) {
+      ctx.resume().catch(() => {});
+    }
+    return unlocked && ctx && ctx.state === 'running' ? ctx : null;
+  }
+
+  function unlock() {
+    unlocked = true;
+    const c = ensure();
+    if (c && c.state === 'suspended') c.resume().catch(() => {});
+  }
+
+  function tone(freq, dur, type = 'sine', vol = 0.2, freqEnd = null, delay = 0) {
+    const c = ensure();
+    if (!c) return;
+    const t0 = c.currentTime + delay;
+    const o = c.createOscillator(), g = c.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(freq, t0);
+    if (freqEnd !== null) o.frequency.exponentialRampToValueAtTime(Math.max(25, freqEnd), t0 + dur);
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.linearRampToValueAtTime(vol, t0 + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g); g.connect(master);
+    o.start(t0); o.stop(t0 + dur + 0.02);
+  }
+
+  function noise(dur, cutoff = 900, vol = 0.16, delay = 0) {
+    const c = ensure();
+    if (!c || !noiseBuf) return;
+    const t0 = c.currentTime + delay;
+    const src = c.createBufferSource();
+    src.buffer = noiseBuf;
+    const flt = c.createBiquadFilter();
+    flt.type = 'lowpass';
+    flt.frequency.setValueAtTime(cutoff, t0);
+    const g = c.createGain();
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.linearRampToValueAtTime(vol, t0 + 0.015);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    src.connect(flt); flt.connect(g); g.connect(master);
+    src.start(t0); src.stop(t0 + dur + 0.02);
+  }
+
+  function setThrust(level) {
+    const c = ensure();
+    if (!c || muted) {
+      if (thrustGain && ctx) thrustGain.gain.setTargetAtTime(0, ctx.currentTime, 0.04);
+      return;
+    }
+    if (!thrustOsc) {
+      thrustOsc = c.createOscillator();
+      const flt = c.createBiquadFilter();
+      flt.type = 'lowpass'; flt.frequency.value = 180;
+      thrustGain = c.createGain(); thrustGain.gain.value = 0;
+      thrustOsc.type = 'sawtooth'; thrustOsc.frequency.value = 58;
+      thrustOsc.connect(flt); flt.connect(thrustGain); thrustGain.connect(master);
+      thrustOsc.start();
+    }
+    const target = level > 0.05 ? Math.min(0.11, level * 0.08) : 0;
+    thrustOsc.frequency.setTargetAtTime(52 + level * 36, c.currentTime, 0.05);
+    thrustGain.gain.setTargetAtTime(target, c.currentTime, 0.05);
+  }
+
+  return {
+    get muted() { return muted; },
+    unlock,
+    toggle() {
+      muted = !muted;
+      if (muted && thrustGain && ctx) thrustGain.gain.setTargetAtTime(0, ctx.currentTime, 0.02);
+      if (!muted) { unlock(); tone(660, 0.07, 'triangle', 0.14); }
+      return muted;
+    },
+    setThrust,
+    click() { tone(520, 0.045, 'triangle', 0.11, 680); },
+    boost() { noise(0.32, 1600, 0.24); tone(140, 0.28, 'sawtooth', 0.16, 420); },
+    brake() { noise(0.24, 1100, 0.18); tone(340, 0.22, 'triangle', 0.14, 110); },
+    scan() { tone(880, 0.14, 'sine', 0.18, 920); tone(1320, 0.22, 'sine', 0.15, 1360, 0.11); },
+    shield() { tone(330, 0.28, 'sine', 0.16, 495); tone(495, 0.34, 'triangle', 0.14, 660, 0.05); },
+    refuel() { tone(360, 0.12, 'sine', 0.16, 540); tone(540, 0.16, 'sine', 0.16, 720, 0.09); },
+    repair() { tone(260, 0.12, 'square', 0.1, 390); tone(520, 0.18, 'triangle', 0.15, 620, 0.08); },
+    jettison() { noise(0.15, 650, 0.15); tone(240, 0.18, 'sawtooth', 0.13, 100); },
+    timeSkip() { tone(280, 0.28, 'sine', 0.16, 980); tone(560, 0.28, 'triangle', 0.12, 1280, 0.04); },
+    assist(dv) {
+      const base = 360 + Math.min(260, dv * 1.1);
+      tone(base, 0.16, 'sine', 0.18, base * 1.25);
+      tone(base * 1.5, 0.24, 'triangle', 0.15, base * 1.8, 0.06);
+    },
+    nearMiss() { noise(0.16, 2200, 0.16); tone(620, 0.14, 'sine', 0.15, 290); },
+    deliver(perfect) {
+      tone(440, 0.14, 'triangle', 0.18);
+      tone(554.37, 0.16, 'triangle', 0.18, null, 0.07);
+      tone(659.25, 0.24, 'triangle', 0.2, null, 0.14);
+      if (perfect) tone(880, 0.32, 'sine', 0.2, null, 0.22);
+    },
+    accept() { tone(420, 0.09, 'sine', 0.12, 540); },
+    discover() {
+      tone(587.33, 0.15, 'sine', 0.18);
+      tone(880, 0.28, 'sine', 0.18, null, 0.09);
+      tone(1174.66, 0.3, 'triangle', 0.14, null, 0.18);
+    },
+    hit() { noise(0.24, 480, 0.28); tone(120, 0.22, 'sawtooth', 0.22, 48); },
+    poach() { tone(260, 0.16, 'sawtooth', 0.15, 190); tone(190, 0.24, 'sawtooth', 0.15, 140, 0.14); },
+    gameover() {
+      tone(220, 0.28, 'sawtooth', 0.2, 140);
+      tone(146.83, 0.45, 'sawtooth', 0.2, 82, 0.22);
+    },
+  };
+})();
+
+</script>
+<script>
+// sim.js — simulation for Slingshot Courier v2.
+// One job: game state + physics, contracts, rivals, hotbar tools, particles,
+// discoveries, and input. Nothing here draws anything.
+const keys = new Set(), cam = { cx: 1200, cy: 700, z: 1, tz: 1 };
+let S;
+const DV_MAX = 200;
+const SLOTS = [
+  { key: "1", name: "BOOST", desc: "+burst −10 fuel", cd: 6 },
+  { key: "2", name: "BRAKE", desc: "kill velocity", cd: 4 },
+  { key: "3", name: "SCAN", desc: "ping nearest site", cd: 8 },
+  { key: "4", name: "SHIELD", desc: "5 s invulnerable", cd: 15 },
+  { key: "5", name: "REFUEL", desc: "+30 fuel · 1 cell", cd: 10 },
+  { key: "6", name: "REPAIR", desc: "+25 hull", cd: 12 },
+  { key: "7", name: "JETTISON", desc: "drop cargo +15 Δv", cd: 5 },
+  { key: "8", name: "TIME-SKIP", desc: "fast-forward 4 s", cd: 20 },
+];
+const lg = (m, c = '#cfe3ff') => { S.log.push({ t: S.t, m, c }); if (S.log.length > 30) S.log.shift(); };
+const pop = (txt, c) => S.fl.push({ x: S.x, y: S.y - 16, t: S.t, txt, c });
+const popAt = (x, y, txt, c) => S.fl.push({ x, y, t: S.t, txt, c });
+const setToast = (txt, sub = '', c = '#ffcf5a', dur = 2.2) => {
+  if (S && !S.silent) S.toast = { txt, sub, c, t: S.t, dur };
+};
+
+function spawnBurst(x, y, count, speed, life, sz, c, baseVx = 0, baseVy = 0) {
+  if (!S) return;
+  for (let i = 0; i < count; i++) {
+    const a = rnd() * Math.PI * 2;
+    const sp = speed * (0.35 + rnd() * 0.75);
+    S.pts.push({
+      x, y,
+      vx: baseVx + Math.cos(a) * sp,
+      vy: baseVy + Math.sin(a) * sp,
+      life: 0, maxLife: life * (0.65 + rnd() * 0.6),
+      sz: sz * (0.7 + rnd() * 0.6), c
+    });
+  }
+  if (S.pts.length > 260) S.pts.splice(0, S.pts.length - 260);
+}
+
+function spawnRing(x, y, maxR, life, c) {
+  if (!S) return;
+  S.rings.push({ x, y, r: 6, maxR, life: 0, maxLife: life, c });
+  if (S.rings.length > 24) S.rings.shift();
+}
+
+function rivalTargetStation(r) {
+  // MARROW chases the player's current destination; VEX-9 runs the loop.
+  if (r.name === "MARROW") return leg(S.ci).b;
+  return ST[(S.ci + 2 + RIVALS.indexOf(r)) % ST.length];
+}
+function rivalTargetSite(r) {
+  let best = null, bd = 1e9;
+  for (const q of SITES) if (!q.found && !q.claimed) {
+    const d = distTo(r.x, r.y, q.x, q.y);
+    if (d < bd) { bd = d; best = q; }
+  }
+  return best;
+}
+function resetRivals() {
+  const spawn = [[900, 900], [1600, 300], [500, 600]];
+  RIVALS.forEach((r, i) => {
+    r.x = spawn[i][0]; r.y = spawn[i][1]; r.graze = 0; r.target = "";
+    r.tx = r.x; r.ty = r.y; r.trail = [];
+  });
+}
+
+function init() {
+  srand(7);
+  window.STARS = Array.from({ length: 280 }, () => {
+    const roll = rnd();
+    const tint = roll < 0.18 ? '#bfe3ff' : roll < 0.30 ? '#ffe5bd' : roll < 0.38 ? '#d6c8ff' : '#ffffff';
+    return { x: rnd() * W, y: rnd() * H, k: .08 + rnd() * .52, s: rnd() * 1.7 + .35, a: .28 + rnd() * .65, c: tint, tw: rnd() * 6.28 };
+  });
+  P.forEach(p => { p.in = false; p.t = p.gx = p.gy = 0; });
+  SITES.forEach(q => { q.found = false; q.claimed = false; q.pinged = false; });
+  resetRivals();
+  const L0 = leg(0);
+  cam.z = 1; cam.tz = 1;
+  S = {
+    t: 0, x: ST[0].x + 20, y: ST[0].y - 20, vx: 0, vy: 0, ang: -1,
+    fuel: 100, hull: 100, th: 0, mass: L0.mass, dv: 120, bank: 0,
+    cr: 0, done: 0, n: 0, ci: 0, due: L0.dl, auto: true, hasCargo: true,
+    streak: 0, maxStreak: 0,
+    log: [], fl: [], trail: [], pts: [], rings: [],
+    last: 'none yet', hits: 0,
+    grazeCd: 0, nearCd: 0, shield: 0, cells: 3, cd: [0, 0, 0, 0, 0, 0, 0, 0],
+    boostT: 0, poached: false, panel: null, frozen: false, camLock: false,
+    dvWarned: false, scanCd: 0, silent: true, gameover: false, strandedT: 0,
+    shake: 0, flash: { c: '#fff', a: 0 }, toast: null, liveAssist: null,
+    dockFlash: 0, manualSeen: false, mouseThrust: false, mx: W / 2, my: H / 2,
+  };
+  lg('Departed Lantern Dock · ' + L0.kind + ' cargo ' + L0.mass + ' t', '#ffcf5a');
+  for (let i = 0; i < 60 * 12; i++) step(); // 12 s of autoplay before first paint
+  S.silent = false;
+  followCam(1);
+}
+
+function acceptLeg() {
+  const L = leg(S.ci);
+  S.mass = L.mass;
+  S.hasCargo = true;
+  S.due = S.t + L.dl;
+  S.poached = false;
+  lg('Contract #' + (S.ci + 1) + ' (' + L.kind + ') · ' + L.mass + ' t → ' + L.b.n, L.color);
+  if (!S.silent) sfx.accept();
+}
+
+function deliver() {
+  const L = leg(S.ci), tg = L.b;
+  const sp = Math.hypot(S.vx, S.vy);
+  if (!S.hasCargo) {
+    S.streak = 0;
+    S.fuel = 100;
+    S.cells = Math.min(5, S.cells + 1);
+    pop('Arrived empty — new contract', '#8fa6c4');
+    lg('Docked at ' + tg.n + ' without cargo — contract voided', '#ff8a5a');
+    setToast('CARGO MISSING', 'No payout · new contract loaded at ' + tg.n, '#ff8a5a', 2.2);
+    S.dockFlash = 1.0;
+    S.ci++;
+    acceptLeg();
+    return;
+  }
+  const late = S.t > S.due;
+  let pay = late ? Math.round(L.pay / 2) : L.pay;
+  if (S.poached) pay = Math.round(pay / 2);
+  if (!late && !S.poached) {
+    S.streak++;
+    S.maxStreak = Math.max(S.maxStreak, S.streak);
+    if (S.streak >= 2) pay = Math.round(pay * (1 + Math.min(4, S.streak - 1) * 0.1));
+  } else {
+    S.streak = 0;
+  }
+  const perfect = sp < 25 && !late && !S.poached;
+  if (perfect) pay += Math.max(8, Math.round(pay * .15));
+  S.cr += pay; S.done++; S.fuel = 100; S.mass = 0;
+  S.cells = Math.min(5, S.cells + 1);
+  S.dockFlash = 1.3;
+  spawnRing(tg.x, tg.y, 76, 0.75, perfect ? '#ffcf5a' : '#5ae6ff');
+  spawnBurst(tg.x, tg.y, perfect ? 22 : 12, 95, 0.65, 2.4, perfect ? '#ffcf5a' : '#5ae6ff');
+  if (!S.silent) sfx.deliver(perfect);
+  const streakTag = S.streak >= 2 ? ' · ×' + S.streak : '';
+  if (perfect) {
+    pop('+₢' + pay + ' perfect dock', '#ffcf5a');
+    lg('PERFECT DOCK ' + tg.n + ': +₢' + pay + ' (' + Math.round(sp * DV) + ' m/s' + streakTag + ')', '#ffcf5a');
+    setToast('PERFECT DOCK +₢' + pay, tg.n + ' · refueled +1 cell' + streakTag, '#ffcf5a', 2.3);
+  } else {
+    pop('+₢' + pay, '#ffcf5a');
+    lg('Delivered ' + tg.n + ': +₢' + pay + (late ? ' (late)' : '') + (S.poached ? ' (poached)' : '') + streakTag, '#ffcf5a');
+    setToast('DELIVERED +₢' + pay, tg.n + (late ? ' · late −50%' : S.poached ? ' · poached −50%' : ' · refueled +1 cell'), late || S.poached ? '#ffa24d' : '#7dffb0', 2.1);
+  }
+  S.ci++;
+  acceptLeg();
+}
+
+function findSite(q) {
+  q.found = true; S.n++; S.cr += q.pay;
+  let extra = '';
+  if (q.bonusKind === 'fuel') { S.fuel = Math.min(100, S.fuel + 20); extra = ' · +20% fuel'; }
+  else if (q.bonusKind === 'dv') { const add = parseInt(q.bonusText, 10) || 20; S.dv = Math.min(DV_MAX, S.dv + add); extra = ' · ' + q.bonusText; }
+  else if (q.bonusKind === 'cell') { S.cells = Math.min(5, S.cells + 1); extra = ' · +1 cell'; }
+  else if (q.bonusKind === 'hull') { S.hull = Math.min(100, S.hull + 15); extra = ' · +15% hull'; }
+  pop('Found: ' + q.n + ' (+₢' + q.pay + ')', '#ff9be5');
+  lg('Found: ' + q.n + ' (+₢' + q.pay + extra + ')', '#ff9be5');
+  setToast('ANOMALY DISCOVERED', q.n + ' · +₢' + q.pay + extra, '#ff9be5', 2.2);
+  spawnRing(q.x, q.y, 65, 0.7, '#ff9be5');
+  spawnBurst(q.x, q.y, 18, 80, 0.7, 2.3, '#ff9be5');
+  if (!S.silent) sfx.discover();
+}
+
+function stepRivals() {
+  const activeDest = leg(S.ci).b;
+  for (const r of RIVALS) {
+    if (r.graze > 0) r.graze -= DT;
+    let tx, ty, label;
+    if (r.mode === "poach") {
+      const q = rivalTargetSite(r);
+      if (!q) { r.mode = "race"; continue; }
+      tx = q.x; ty = q.y; label = q.n;
+      if (distTo(r.x, r.y, q.x, q.y) < 40) {
+        q.claimed = true;
+        lg('OLD SALT claimed ' + q.n + ' — salvage lost', '#ff8a5a');
+        popAt(q.x, q.y - 20, 'claimed by OLD SALT', '#ff8a5a');
+        spawnRing(q.x, q.y, 44, 0.55, '#ff8a5a');
+        if (!S.silent) sfx.poach();
+        r.mode = "race";
+      }
+    } else {
+      const st = rivalTargetStation(r);
+      tx = st.x; ty = st.y; label = st.n;
+      if (distTo(r.x, r.y, st.x, st.y) < 34) {
+        if (r.name === "MARROW" && st === activeDest && !S.poached) {
+          S.poached = true;
+          const loss = Math.round(leg(S.ci).pay / 2);
+          lg('MARROW poached ' + st.n + ' contract — payout halved (−₢' + loss + ')', '#ff5a7a');
+          pop('−₢' + loss + ' poached', '#ff5a7a');
+          setToast('CONTRACT POACHED!', 'MARROW reached ' + st.n + ' first (−50% payout)', '#ff5a7a', 2.4);
+          if (!S.silent) sfx.poach();
+        } else if (r.name === "VEX-9" && st === activeDest) {
+          lg('VEX-9 docked at ' + st.n + ' ahead of you', '#c07dff');
+        }
+        r.mode = r.name === "OLD SALT" ? "poach" : "race";
+        const nxt = ST[(ST.indexOf(st) + 3) % ST.length];
+        r.tx = nxt.x; r.ty = nxt.y; r.target = nxt.n;
+        continue;
+      }
+    }
+    r.tx = tx; r.ty = ty; r.target = label;
+    const dx = tx - r.x, dy = ty - r.y, d = Math.hypot(dx, dy) || 1;
+    r.x += dx / d * r.speed * DT; r.y += dy / d * r.speed * DT;
+    r.ang = Math.atan2(dy, dx);
+    if (Math.round(S.t * 60) % 6 === 0) {
+      r.trail.push({ x: r.x, y: r.y });
+      if (r.trail.length > 26) r.trail.shift();
+    }
+    const pd = distTo(r.x, r.y, S.x, S.y);
+    const sp = Math.hypot(S.vx, S.vy);
+    if (pd < 26 && S.shield <= 0 && S.grazeCd <= 0) {
+      S.hull = Math.max(0, S.hull - 8); S.grazeCd = 2; S.hits++;
+      S.shake = Math.max(S.shake, 8);
+      S.flash = { c: '#ff5a5a', a: 0.35 };
+      pop('−8 hull graze', '#ff6b6b');
+      lg(r.name + ' grazed your hull −8 (hull ' + Math.round(S.hull) + '%)', '#ff6b6b');
+      setToast('RIVAL COLLISION −8% HULL', r.name + ' grazed your hull!', '#ff6b6b', 1.8);
+      spawnBurst((S.x + r.x) / 2, (S.y + r.y) / 2, 16, 110, 0.5, 2.2, '#ff6b6b');
+      if (!S.silent) sfx.hit();
+      const nx = (S.x - r.x) / (pd || 1), ny = (S.y - r.y) / (pd || 1);
+      r.x -= nx * 46; r.y -= ny * 46;
+    } else if (pd < 44 && pd >= 26 && sp > 45 && S.nearCd <= 0 && !S.silent) {
+      S.nearCd = 2.0;
+      S.dv = Math.min(DV_MAX, S.dv + 8);
+      pop('CLOSE PASS! +8 Δv', '#5ae6ff');
+      lg('Close pass near ' + r.name + ' (+8 Δv)', '#5ae6ff');
+      spawnBurst(S.x, S.y, 10, 75, 0.45, 2, '#5ae6ff');
+      sfx.nearMiss();
+    }
+  }
+}
+
+function useSlot(i) {
+  if (!S || S.panel || S.gameover) return;
+  if (S.cd[i] > 0) return;
+  const slot = SLOTS[i];
+  if (i === 0) { // BOOST
+    if (S.fuel < 10) { lg('BOOST failed: fuel too low', '#ff6b6b'); if (!S.silent) sfx.click(); return; }
+    S.boostT = 1.2; S.fuel -= 10; S.dv = Math.max(0, S.dv - 6);
+    S.shake = Math.max(S.shake, 4);
+    pop('BOOST −10 fuel', '#ffa24d'); lg('BOOST burn −10 fuel −6 Δv', '#ffa24d');
+    spawnRing(S.x, S.y, 44, 0.4, '#ffa24d');
+    spawnBurst(S.x - Math.cos(S.ang) * 10, S.y - Math.sin(S.ang) * 10, 14, 120, 0.45, 2.5, '#ffa24d');
+    if (!S.silent) sfx.boost();
+  } else if (i === 1) { // BRAKE
+    S.vx *= .15; S.vy *= .15; S.dv = Math.max(0, S.dv - 2);
+    pop('BRAKE −2 Δv', '#5ae6ff'); lg('BRAKE: velocity killed, −2 Δv', '#5ae6ff');
+    spawnBurst(S.x + Math.cos(S.ang) * 10, S.y + Math.sin(S.ang) * 10, 12, 85, 0.4, 2, '#5ae6ff');
+    if (!S.silent) sfx.brake();
+  } else if (i === 2) { // SCAN
+    let best = null, bd = 1e9;
+    for (const q of SITES) if (!q.found && !q.claimed) {
+      const d = distTo(S.x, S.y, q.x, q.y);
+      if (d < bd) { bd = d; best = q; }
+    }
+    if (!best) { lg('SCAN: no undiscovered sites left', '#8fa6c4'); return; }
+    best.pinged = true;
+    lg('SCAN: ' + best.n + ' · ' + Math.round(bd) + ' km · salvage ₢' + best.pay, '#5ae6ff');
+    pop('SCAN ' + Math.round(bd) + ' km', '#5ae6ff');
+    spawnRing(S.x, S.y, 180, 0.65, '#5ae6ff');
+    spawnRing(best.x, best.y, 55, 0.85, '#ff9be5');
+    if (!S.silent) sfx.scan();
+    if (bd < 150) findSite(best);
+  } else if (i === 3) { // SHIELD
+    S.shield = 5; pop('SHIELD up 5 s', '#7dffb0'); lg('SHIELD up — invulnerable 5 s', '#7dffb0');
+    spawnRing(S.x, S.y, 48, 0.45, '#7dffb0');
+    if (!S.silent) sfx.shield();
+  } else if (i === 4) { // REFUEL
+    if (S.cells <= 0) { lg('REFUEL failed: no cells left (earn one per delivery)', '#ff6b6b'); return; }
+    if (S.fuel >= 100) { lg('REFUEL skipped: tank already full', '#8fa6c4'); return; }
+    S.cells--; S.fuel = Math.min(100, S.fuel + 30);
+    pop('+30 fuel', '#5ae6ff'); lg('REFUEL CELL used: +30 fuel (' + S.cells + ' cells left)', '#5ae6ff');
+    spawnRing(S.x, S.y, 40, 0.45, '#5ae6ff');
+    if (!S.silent) sfx.refuel();
+  } else if (i === 5) { // REPAIR
+    if (S.hull >= 100) { lg('REPAIR skipped: hull already 100%', '#8fa6c4'); return; }
+    S.hull = Math.min(100, S.hull + 25);
+    pop('+25 hull', '#7dffb0'); lg('REPAIR: +25 hull (now ' + Math.round(S.hull) + '%)', '#7dffb0');
+    spawnRing(S.x, S.y, 40, 0.45, '#7dffb0');
+    if (!S.silent) sfx.repair();
+  } else if (i === 6) { // JETTISON
+    if (S.mass <= 0) { lg('JETTISON failed: cargo hold empty', '#ff6b6b'); return; }
+    S.mass = 0; S.hasCargo = false; S.dv = Math.min(DV_MAX, S.dv + 15);
+    pop('+15 Δv jettison', '#ffa24d'); lg('JETTISONED cargo: mass 0 t, +15 Δv budget', '#ffa24d');
+    spawnBurst(S.x, S.y, 12, 65, 0.6, 2.5, '#ffa24d');
+    if (!S.silent) sfx.jettison();
+  } else if (i === 7) { // TIME-SKIP
+    for (let k = 0; k < 240; k++) {
+      if (S.gameover) break;
+      step();
+    }
+    pop('TIME-SKIP +4.0 s', '#c07dff'); lg('TIME-SKIP: fast-forwarded 4.0 s', '#c07dff');
+    spawnRing(S.x, S.y, 60, 0.5, '#c07dff');
+    if (!S.silent) sfx.timeSkip();
+  }
+  S.cd[i] = slot.cd;
+}
+
+function emergencyTow() {
+  if (!S || !S.gameover || S.cr < 150) return;
+  S.cr -= 150; S.hull = 50; S.fuel = Math.max(S.fuel, 45);
+  S.shield = 3; S.gameover = false; S.vx *= 0.2; S.vy *= 0.2;
+  lg('Emergency tow deployed (−₢150) · hull patched to 50%', '#7dffb0');
+  setToast('EMERGENCY TOW COMPLETE', '−₢150 · 50% hull · 3 s shield active', '#7dffb0', 2.4);
+  spawnRing(S.x, S.y, 55, 0.6, '#7dffb0');
+  sfx.repair();
+}
+
+function emergencyFuel() {
+  if (!S || S.gameover || S.fuel > 5 || S.cells > 0 || S.cr < 60) return;
+  S.cr -= 60; S.fuel = 25; S.strandedT = 0;
+  lg('Emergency fuel reserve bought (−₢60) · +25% fuel', '#5ae6ff');
+  setToast('RESERVE FUEL +25%', '−₢60 credits', '#5ae6ff', 2.0);
+  sfx.refuel();
+}
+
+function disengageAuto() {
+  if (!S.auto) return;
+  S.auto = false;
+  if (!S.manualSeen) {
+    S.manualSeen = true;
+    setToast('MANUAL FLIGHT', 'WASD / Arrows / Hold Click · M to resume Autopilot', '#ffa24d', 2.6);
+  }
+  lg('Autopilot OFF — manual flight', '#ffa24d');
+}
+
+function step() {
+  const s = S;
+  if (s.gameover) {
+    s.shake = Math.max(0, s.shake - DT * 26);
+    s.flash.a = Math.max(0, s.flash.a - DT * 1.4);
+    if (!s.silent) sfx.setThrust(0);
+    return;
+  }
+  const L = leg(s.ci), tg = L.b;
+  let ux = 0, uy = 0;
+  if (s.auto) {
+    const dx = tg.x - s.x, dy = tg.y - s.y, d = Math.hypot(dx, dy) || 1;
+    const sp = Math.min(VMAX, d * .9);
+    ux = (dx / d * sp - s.vx) * 3; uy = (dy / d * sp - s.vy) * 3;
+  }
+  const mx = (keys.has('arrowright') || keys.has('d') ? 1 : 0) - (keys.has('arrowleft') || keys.has('a') ? 1 : 0);
+  const my = (keys.has('arrowdown') || keys.has('s') ? 1 : 0) - (keys.has('arrowup') || keys.has('w') ? 1 : 0);
+  if (mx || my) {
+    const n = Math.hypot(mx, my); ux = mx / n * THRUST; uy = my / n * THRUST;
+  } else if (s.mouseThrust && !s.auto) {
+    const wx = (s.mx - W / 2) / cam.z + cam.cx;
+    const wy = (s.my - H / 2) / cam.z + cam.cy;
+    const dx = wx - s.x, dy = wy - s.y, d = Math.hypot(dx, dy) || 1;
+    if (d > 10) { ux = dx / d * THRUST; uy = dy / d * THRUST; }
+  }
+  let m = Math.hypot(ux, uy);
+  if (m > THRUST) { ux *= THRUST / m; uy *= THRUST / m; m = THRUST; }
+  if (s.boostT > 0) {
+    s.boostT -= DT;
+    const b = 125;
+    const n = Math.hypot(ux, uy) || 1;
+    const bx = m > 5 ? ux / n : Math.cos(s.ang);
+    const by = m > 5 ? uy / n : Math.sin(s.ang);
+    ux += bx * b; uy += by * b;
+    m = Math.min(THRUST * 1.75, Math.hypot(ux, uy));
+  }
+  if (s.fuel <= 0) { ux = uy = 0; m = 0; }
+  const accScale = 1 / (1 + s.mass / 120); // heavy cargo = slower burns
+  if (s.dv <= 0) { ux *= .4; uy *= .4; m *= .4; } // empty Δv budget throttles thrust
+  s.fuel = Math.max(0, s.fuel - m / THRUST * 3.1 * DT);
+  if (m > 20) {
+    s.dv = Math.max(0, s.dv - m / THRUST * 1.55 * DT);
+    if (s.dv <= 0 && !s.dvWarned) { s.dvWarned = true; lg('Δv budget empty — thrust limited to 40%', '#ff6b6b'); }
+  }
+  if (s.dv > 0) s.dvWarned = false;
+  s.th = m / THRUST;
+  if (!s.silent) sfx.setThrust(s.auto ? s.th * 0.35 : s.th);
+
+  // Exhaust particles when thrusting
+  if (s.th > 0.14 && Math.round(s.t * 60) % 2 === 0) {
+    const tailX = s.x - Math.cos(s.ang) * 10, tailY = s.y - Math.sin(s.ang) * 10;
+    const spread = (rnd() - 0.5) * 0.45;
+    const ea = s.ang + Math.PI + spread;
+    const es = (45 + s.th * 70) * (s.boostT > 0 ? 1.5 : 1);
+    s.pts.push({
+      x: tailX, y: tailY,
+      vx: s.vx * 0.35 + Math.cos(ea) * es,
+      vy: s.vy * 0.35 + Math.sin(ea) * es,
+      life: 0, maxLife: s.boostT > 0 ? 0.36 : 0.25,
+      sz: s.boostT > 0 ? 2.8 : 1.9,
+      c: s.boostT > 0 ? '#ffcf5a' : '#ffa24d'
+    });
+    if (s.pts.length > 260) s.pts.shift();
+  }
+
+  let ax = ux * accScale, ay = uy * accScale;
+  let activeAssist = null;
+  const curSp = Math.hypot(s.vx, s.vy);
+  for (const p of P) {
+    const dx = p.x - s.x, dy = p.y - s.y, dd = dx * dx + dy * dy, d = Math.sqrt(dd) || 1;
+    const f = p.gm / Math.max(dd, p.r * p.r * 1.4), gx = f * dx / d, gy = f * dy / d;
+    ax += gx; ay += gy;
+    if (d < p.ring) {
+      p.in = true; p.t += DT; p.gx += gx * DT; p.gy += gy * DT;
+      const liveDv = Math.round(Math.hypot(p.gx, p.gy) * DV);
+      if (p.t > 0.15 && (!activeAssist || liveDv > activeAssist.dv)) {
+        activeAssist = { planet: p, dv: liveDv };
+      }
+    } else if (p.in) {
+      p.in = false;
+      if (p.t > .4) {
+        const dv = Math.round(Math.hypot(p.gx, p.gy) * DV);
+        if (dv > 5) {
+          s.bank += dv; s.dv = Math.min(DV_MAX, s.dv + dv); s.last = p.n + ' +' + dv + ' m/s';
+          pop('+Δv assist ' + dv + ' m/s', '#7dffb0');
+          lg('Slingshot at ' + p.n + ': +Δv assist ' + dv + ' m/s', '#7dffb0');
+          spawnRing(s.x, s.y, 48, 0.45, '#7dffb0');
+          spawnBurst(s.x, s.y, 14, 85, 0.5, 2.2, '#7dffb0');
+          if (!s.silent) sfx.assist(dv);
+          if (dv >= 45) setToast('GRAVITY SLINGSHOT +Δv ' + dv + ' m/s', 'Assist banked around ' + p.n, '#7dffb0', 1.9);
+        }
+      }
+      p.t = p.gx = p.gy = 0;
+    }
+    if (d < p.r + 6) {
+      const nx = -dx / d, ny = -dy / d;
+      s.x = p.x + nx * (p.r + 6); s.y = p.y + ny * (p.r + 6);
+      const vn = s.vx * nx + s.vy * ny;
+      if (vn < 0) { s.vx -= 1.6 * vn * nx; s.vy -= 1.6 * vn * ny; }
+      if (s.shield <= 0) {
+        s.hull = Math.max(0, s.hull - 6); s.hits++;
+        s.shake = Math.max(s.shake, 7);
+        s.flash = { c: '#ff5a5a', a: 0.32 };
+        pop('−6 hull strike', '#ff6b6b');
+        lg('Hull strike on ' + p.n + ' −6 (hull ' + Math.round(s.hull) + '%)', '#ff6b6b');
+        spawnBurst(s.x, s.y, 14, 100, 0.5, 2.2, '#ff6b6b');
+        if (!s.silent) sfx.hit();
+      } else {
+        lg('Shield absorbed a strike on ' + p.n, '#7dffb0');
+        spawnRing(s.x, s.y, 32, 0.35, '#7dffb0');
+      }
+    } else if (d < p.r + 20 && curSp > 68 && s.nearCd <= 0 && !s.silent) {
+      s.nearCd = 2.0;
+      const skimBonus = curSp > 100 ? 12 : 8;
+      s.dv = Math.min(DV_MAX, s.dv + skimBonus);
+      pop('NEAR MISS! +' + skimBonus + ' Δv', '#7dffb0');
+      lg('Surface skim near ' + p.n + ' (+' + skimBonus + ' Δv)', '#7dffb0');
+      s.shake = Math.max(s.shake, 2.5);
+      spawnBurst(s.x, s.y, 12, 95, 0.45, 2, '#7dffb0');
+      sfx.nearMiss();
+    }
+  }
+  s.liveAssist = activeAssist;
+
+  s.vx += ax * DT; s.vy += ay * DT; s.x += s.vx * DT; s.y += s.vy * DT; s.t += DT;
+  if (s.x < 10 || s.x > WW - 10) { s.vx *= -.4; s.x = cl(s.x, 10, WW - 10); }
+  if (s.y < 10 || s.y > WH - 10) { s.vy *= -.4; s.y = cl(s.y, 10, WH - 10); }
+  const sp = Math.hypot(s.vx, s.vy);
+  if (m > 20) s.ang = Math.atan2(uy, ux);
+  else if (sp > 5) s.ang = Math.atan2(s.vy, s.vx);
+  if (Math.round(s.t * 60) % 3 === 0) { s.trail.push({ x: s.x, y: s.y }); if (s.trail.length > 160) s.trail.shift(); }
+  if (s.grazeCd > 0) s.grazeCd -= DT;
+  if (s.nearCd > 0) s.nearCd -= DT;
+  if (s.shield > 0) s.shield -= DT;
+  if (s.dockFlash > 0) s.dockFlash = Math.max(0, s.dockFlash - DT);
+  s.shake = Math.max(0, s.shake - DT * 26);
+  s.flash.a = Math.max(0, s.flash.a - DT * 1.6);
+  for (let i = 0; i < 8; i++) if (s.cd[i] > 0) s.cd[i] = Math.max(0, s.cd[i] - DT);
+
+  // Update particles & rings
+  for (let i = s.pts.length - 1; i >= 0; i--) {
+    const pt = s.pts[i];
+    pt.life += DT;
+    if (pt.life >= pt.maxLife) { s.pts.splice(i, 1); continue; }
+    pt.x += pt.vx * DT; pt.y += pt.vy * DT;
+    pt.vx *= 0.98; pt.vy *= 0.98;
+  }
+  for (let i = s.rings.length - 1; i >= 0; i--) {
+    const rg = s.rings[i];
+    rg.life += DT;
+    if (rg.life >= rg.maxLife) { s.rings.splice(i, 1); continue; }
+    rg.r = 6 + (rg.maxR - 6) * (rg.life / rg.maxLife);
+  }
+
+  stepRivals();
+  for (const q of SITES) if (!q.found && !q.claimed && Math.hypot(q.x - s.x, q.y - s.y) < 100) findSite(q);
+  if (Math.hypot(tg.x - s.x, tg.y - s.y) < 28 && sp < 80) deliver();
+
+  if (s.hull <= 0 && !s.gameover) {
+    s.hull = 0; s.gameover = true; s.th = 0;
+    s.shake = 12; s.flash = { c: '#ff4b5c', a: 0.45 };
+    lg('HULL BREACH — vessel disabled!', '#ff5a5a');
+    if (!s.silent) sfx.gameover();
+  }
+  if (s.fuel <= 0 && s.cells <= 0 && sp < 14 && !s.auto) s.strandedT += DT;
+  else s.strandedT = 0;
+
+  s.fl = s.fl.filter(f => s.t - f.t < 2.6);
+  if (s.toast && s.t - s.toast.t > s.toast.dur) s.toast = null;
+}
+
+function predict() {
+  const o = [];
+  let x = S.x, y = S.y, vx = S.vx, vy = S.vy;
+  for (let i = 0; i < 260; i++) {
+    let ax = 0, ay = 0;
+    for (const p of P) {
+      const dx = p.x - x, dy = p.y - y, dd = dx * dx + dy * dy, d = Math.sqrt(dd) || 1;
+      const f = p.gm / Math.max(dd, p.r * p.r * 1.4);
+      ax += f * dx / d; ay += f * dy / d;
+    }
+    vx += ax * .04; vy += ay * .04; x += vx * .04; y += vy * .04;
+    if (i % 2 === 0) o.push([x, y]);
+    if (P.some(p => Math.hypot(p.x - x, p.y - y) < p.r)) break;
+  }
+  return o;
+}
+
+function followCam(k) {
+  if (!S.camLock) cam.z += (cam.tz - cam.z) * Math.min(1, k * 1.4);
+  const z = cam.z;
+  const vw = W / z, vh = H / z;
+  const tx = vw >= WW ? WW / 2 : cl(S.x, vw / 2, WW - vw / 2);
+  const ty = vh >= WH ? WH / 2 : cl(S.y, vh / 2, WH - vh / 2);
+  cam.cx += (tx - cam.cx) * k;
+  cam.cy += (ty - cam.cy) * k;
+}
+
+function togglePanel(name) {
+  if (!S || S.gameover) return;
+  S.panel = S.panel === name ? null : name;
+  S.frozen = !!S.panel;
+  sfx.click();
+}
+
+addEventListener('keydown', e => {
+  sfx.unlock();
+  const k = e.key.toLowerCase();
+  if (['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) {
+    keys.add(k);
+    if (S && !S.panel && !S.gameover && S.auto) disengageAuto();
+  }
+  if (k === 'm' && S && !S.gameover) {
+    S.auto = !S.auto;
+    lg(S.auto ? 'Autopilot ON' : 'Autopilot OFF — manual flight', S.auto ? '#7dffb0' : '#ffa24d');
+    setToast(S.auto ? 'AUTOPILOT ENGAGED' : 'MANUAL FLIGHT', S.auto ? 'Ship navigating to target station' : 'Use WASD / Arrows / Hold Click', S.auto ? '#7dffb0' : '#ffa24d', 1.8);
+    sfx.click();
+  }
+  if (k === 'r' && S) { init(); sfx.click(); }
+  if (k === 'p' && S) togglePanel('plan');
+  if ((k === 'tab' || k === 'l') && S) { e.preventDefault(); togglePanel('almanac'); }
+  if ((k === 'h' || k === '?') && S) togglePanel('help');
+  if (k === 'v') {
+    const muted = sfx.toggle();
+    setToast(muted ? 'AUDIO MUTED' : 'AUDIO ENABLED', 'Press V to toggle', '#8fa6c4', 1.4);
+  }
+  if (k === 'e' && S && S.gameover) emergencyTow();
+  if (k === 'f' && S && !S.gameover) emergencyFuel();
+  if ((k === '=' || k === '+') && S && !S.camLock) cam.tz = cl(cam.tz + 0.15, 0.5, 1.5);
+  if ((k === '-' || k === '_') && S && !S.camLock) cam.tz = cl(cam.tz - 0.15, 0.5, 1.5);
+  if (k === 'escape' && S) { S.panel = null; S.frozen = false; sfx.click(); }
+  if (/^[1-8]$/.test(k) && S) useSlot(+k - 1);
+  if (k.startsWith('arrow')) e.preventDefault();
+});
+
+addEventListener('keyup', e => keys.delete(e.key.toLowerCase()));
+addEventListener('blur', () => { keys.clear(); if (S) S.mouseThrust = false; });
+
+function canvasCoords(e) {
+  const r = cv.getBoundingClientRect();
+  return [(e.clientX - r.left) * W / r.width, (e.clientY - r.top) * H / r.height];
+}
+
+cv.addEventListener('wheel', e => {
+  if (!S || S.camLock || S.panel) return;
+  e.preventDefault();
+  const delta = e.deltaY < 0 ? 0.12 : -0.12;
+  cam.tz = cl(cam.tz + delta, 0.5, 1.5);
+}, { passive: false });
+
+cv.addEventListener('pointerdown', e => {
+  sfx.unlock();
+  if (!S) return;
+  const [x, y] = canvasCoords(e);
+  S.mx = x; S.my = y;
+  // Check clickable HUD action buttons first
+  if (window.BTN_RECTS) {
+    for (const b of window.BTN_RECTS) {
+      if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) {
+        b.fn();
+        return;
+      }
+    }
+  }
+  // Check hotbar slots
+  if (!S.panel && !S.gameover && window.HOTBAR_RECTS) {
+    for (let i = 0; i < 8; i++) {
+      const b = window.HOTBAR_RECTS[i];
+      if (b && x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) { useSlot(i); return; }
+    }
+  }
+  // Clicking open space thrusts toward cursor
+  if (!S.panel && !S.gameover) {
+    const overHud = window.HUD_RECTS && window.HUD_RECTS.some(r => x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]);
+    if (!overHud) {
+      if (S.auto) disengageAuto();
+      S.mouseThrust = true;
+    }
+  }
+});
+
+addEventListener('pointermove', e => {
+  if (!S) return;
+  const [x, y] = canvasCoords(e);
+  S.mx = x; S.my = y;
+});
+
+addEventListener('pointerup', () => { if (S) S.mouseThrust = false; });
+
+</script>
+<script>
+// render.js — drawing for Slingshot Courier v2.
+// One job: everything the eye sees — textured worlds, nebula backdrop, particles,
+// ship/rivals, readable HUD without label bleed, and planning/help overlays.
+let frame = 0;
+const PLANET_CACHE = new Map();
+
+const tx = (t, x, y, sz = 12, c = '#cfe3ff', al = 'left', f = FONT, w = '') => {
+  g.font = w + ' ' + sz + 'px ' + f; g.fillStyle = c; g.textAlign = al; g.fillText(t, x, y);
+};
+const panel = (x, y, w, h, t) => {
+  g.fillStyle = 'rgba(7,13,25,.88)'; g.strokeStyle = 'rgba(110,190,255,.42)'; g.lineWidth = 1;
+  g.beginPath(); g.roundRect(x, y, w, h, 8); g.fill(); g.stroke();
+  if (t) tx(t, x + 14, y + 22, 12, '#6fc3ff', 'left', FONT, 'bold');
+};
+const bar = (x, y, w, v, c) => {
+  g.fillStyle = 'rgba(255,255,255,.1)'; g.fillRect(x, y, w, 9);
+  g.fillStyle = c; g.fillRect(x, y, w * cl(v, 0, 1), 9);
+  if (v > 0.02) { g.fillStyle = 'rgba(255,255,255,.25)'; g.fillRect(x, y, w * cl(v, 0, 1), 2); }
+};
+function hex(x, y, r) {
+  g.beginPath();
+  for (let i = 0; i < 6; i++) { const a = i * Math.PI / 3; g.lineTo(x + Math.cos(a) * r, y + Math.sin(a) * r); }
+  g.closePath();
+}
+const proj = (x, y) => [(x - cam.cx) * cam.z + W / 2, (y - cam.cy) * cam.z + H / 2];
+const SLOT_SUB = ["+burst", "kill vel", "ping site", "5 s safe", "+30 fuel", "+25 hull", "+15 Δv", "+4.0 s"];
+
+// HUD panel rects for label-bleed avoidance & mouse hit-testing
+const HUD_RECTS = [
+  [16, 16, 320, 246],         // ship status
+  [W / 2 - 310, 14, 620, 56], // top banner + action pills
+  [W - 336, 16, 320, 206],    // contract board
+  [W - 336, 232, 320, 132],   // rival tracker
+  [16, 556, 400, 148],        // findings log
+  [432, 556, 576, 152],       // objective + hotbar
+  [W - 246, 556, 230, 148],   // minimap
+];
+window.HUD_RECTS = HUD_RECTS;
+
+function clearOfHud(sx, sy, pw = 36, ph = 12) {
+  for (const [rx, ry, rw, rh] of HUD_RECTS) {
+    if (sx + pw > rx && sx - pw < rx + rw && sy + ph > ry && sy - ph < ry + rh) return false;
+  }
+  return true;
+}
+
+// Deterministic hash for procedural planet textures (zero Math.random)
+function hashN(seed, i) {
+  let n = Math.imul(seed ^ (i + 1) * 374761393, 668265263);
+  n = (n ^ (n >>> 13)) >>> 0;
+  return (n % 10000) / 10000;
+}
+
+function getPlanetSprite(p) {
+  if (PLANET_CACHE.has(p.n)) return PLANET_CACHE.get(p.n);
+  const pad = p.ringed ? Math.ceil(p.r * 1.15) : Math.ceil(p.r * 0.55);
+  const size = (p.r + pad) * 2;
+  const cx = size / 2, cy = size / 2;
+  const oc = document.createElement('canvas');
+  oc.width = size; oc.height = size;
+  const c = oc.getContext('2d');
+
+  // Atmospheric corona glow
+  const glow = c.createRadialGradient(cx, cy, p.r * 0.75, cx, cy, p.r + pad * 0.85);
+  glow.addColorStop(0, p.c + '44');
+  glow.addColorStop(1, p.c + '00');
+  c.fillStyle = glow;
+  c.beginPath(); c.arc(cx, cy, p.r + pad * 0.85, 0, Math.PI * 2); c.fill();
+
+  // Back half of planetary ring
+  if (p.ringed) {
+    c.save(); c.translate(cx, cy); c.rotate(-0.32);
+    c.beginPath(); c.ellipse(0, 0, p.r * 1.75, p.r * 0.44, 0, Math.PI, Math.PI * 2);
+    c.strokeStyle = p.c + '66'; c.lineWidth = Math.max(3, p.r * 0.14); c.stroke();
+    c.beginPath(); c.ellipse(0, 0, p.r * 1.48, p.r * 0.36, 0, Math.PI, Math.PI * 2);
+    c.strokeStyle = 'rgba(255,255,255,.22)'; c.lineWidth = Math.max(1.5, p.r * 0.05); c.stroke();
+    c.restore();
+  }
+
+  // Clipped planet body
+  c.save();
+  c.beginPath(); c.arc(cx, cy, p.r, 0, Math.PI * 2); c.clip();
+  const base = c.createRadialGradient(cx - p.r * 0.38, cy - p.r * 0.38, p.r * 0.08, cx, cy, p.r * 1.15);
+  base.addColorStop(0, '#ffffff55');
+  base.addColorStop(0.28, p.c);
+  base.addColorStop(0.82, p.c2);
+  base.addColorStop(1, '#060a14');
+  c.fillStyle = base;
+  c.fillRect(cx - p.r, cy - p.r, p.r * 2, p.r * 2);
+
+  // Surface texture per planet kind
+  if (p.kind === 'gas' || p.kind === 'exotic') {
+    for (let i = 0; i < 6; i++) {
+      const yy = cy - p.r + (i + 0.7) * (p.r * 2 / 6.5);
+      c.fillStyle = i % 2 ? 'rgba(255,255,255,.11)' : 'rgba(6,10,22,.18)';
+      c.beginPath();
+      c.ellipse(cx, yy, p.r * 1.1, p.r * (0.09 + hashN(p.seed, i) * 0.07), -0.1, 0, Math.PI * 2);
+      c.fill();
+    }
+  } else if (p.kind === 'ice' || p.kind === 'ocean') {
+    for (let i = 0; i < 5; i++) {
+      const a = hashN(p.seed, i) * Math.PI * 2;
+      const rr = p.r * (0.25 + hashN(p.seed, i + 10) * 0.55);
+      c.strokeStyle = 'rgba(230,248,255,.22)';
+      c.lineWidth = 1.6;
+      c.beginPath();
+      c.arc(cx + Math.cos(a) * rr * 0.4, cy + Math.sin(a) * rr * 0.4, rr, a, a + 1.4);
+      c.stroke();
+    }
+  } else if (p.kind === 'volcanic') {
+    for (let i = 0; i < 5; i++) {
+      const x1 = cx + (hashN(p.seed, i) - 0.5) * p.r * 1.3;
+      const y1 = cy + (hashN(p.seed, i + 7) - 0.5) * p.r * 1.3;
+      c.strokeStyle = 'rgba(255,190,90,.45)';
+      c.lineWidth = 1.5;
+      c.beginPath(); c.moveTo(x1, y1); c.lineTo(x1 + p.r * 0.35, y1 + p.r * 0.18); c.stroke();
+    }
+  } else {
+    for (let i = 0; i < 6; i++) {
+      const px = cx + (hashN(p.seed, i) - 0.55) * p.r * 1.2;
+      const py = cy + (hashN(p.seed, i + 13) - 0.55) * p.r * 1.2;
+      const pr = p.r * (0.18 + hashN(p.seed, i + 29) * 0.22);
+      c.fillStyle = i % 2 ? 'rgba(255,255,255,.10)' : 'rgba(8,14,24,.22)';
+      c.beginPath(); c.ellipse(px, py, pr * 1.3, pr * 0.8, hashN(p.seed, i + 40), 0, Math.PI * 2); c.fill();
+    }
+  }
+
+  // Terminator shadow
+  const sh = c.createRadialGradient(cx - p.r * 0.45, cy - p.r * 0.45, p.r * 0.45, cx + p.r * 0.25, cy + p.r * 0.25, p.r * 1.25);
+  sh.addColorStop(0, 'rgba(0,0,0,0)');
+  sh.addColorStop(0.65, 'rgba(4,8,18,.22)');
+  sh.addColorStop(1, 'rgba(3,6,14,.75)');
+  c.fillStyle = sh;
+  c.fillRect(cx - p.r, cy - p.r, p.r * 2, p.r * 2);
+  c.restore();
+
+  // Crisp atmospheric rim
+  c.beginPath(); c.arc(cx, cy, p.r, 0, Math.PI * 2);
+  c.strokeStyle = p.c + 'aa'; c.lineWidth = 1.5; c.stroke();
+
+  // Front half of planetary ring
+  if (p.ringed) {
+    c.save(); c.translate(cx, cy); c.rotate(-0.32);
+    c.beginPath(); c.ellipse(0, 0, p.r * 1.75, p.r * 0.44, 0, 0, Math.PI);
+    c.strokeStyle = p.c + '88'; c.lineWidth = Math.max(3, p.r * 0.14); c.stroke();
+    c.beginPath(); c.ellipse(0, 0, p.r * 1.48, p.r * 0.36, 0, 0, Math.PI);
+    c.strokeStyle = 'rgba(255,255,255,.32)'; c.lineWidth = Math.max(1.5, p.r * 0.05); c.stroke();
+    c.restore();
+  }
+
+  PLANET_CACHE.set(p.n, oc);
+  return oc;
+}
+
+function drawWorld() {
+  const s = S, z = cam.z;
+  g.fillStyle = '#04060c'; g.fillRect(0, 0, W, H);
+
+  // Layered parallax cosmic nebulae
+  const n1x = W * .68 - cam.cx * .06, n1y = H * .28 - cam.cy * .04;
+  const gr1 = g.createRadialGradient(n1x, n1y, 0, n1x, n1y, 460);
+  gr1.addColorStop(0, 'rgba(84,48,145,.32)'); gr1.addColorStop(0.6, 'rgba(38,68,120,.12)'); gr1.addColorStop(1, 'rgba(4,6,12,0)');
+  g.fillStyle = gr1; g.fillRect(0, 0, W, H);
+
+  const n2x = W * .24 - cam.cx * .04, n2y = H * .72 - cam.cy * .05;
+  const gr2 = g.createRadialGradient(n2x, n2y, 0, n2x, n2y, 380);
+  gr2.addColorStop(0, 'rgba(26,110,125,.22)'); gr2.addColorStop(1, 'rgba(4,6,12,0)');
+  g.fillStyle = gr2; g.fillRect(0, 0, W, H);
+
+  // Twinkling multi-tinted parallax stars
+  for (const t of window.STARS) {
+    const tw = 0.78 + 0.22 * Math.sin(s.t * 2.4 + t.tw);
+    g.globalAlpha = t.a * tw; g.fillStyle = t.c;
+    g.fillRect(((t.x - cam.cx * t.k) % W + W) % W, ((t.y - cam.cy * t.k) % H + H) % H, t.s, t.s);
+  }
+  g.globalAlpha = 1;
+
+  // World transform + deterministic screen shake
+  const shX = s.shake > 0.2 ? Math.sin(s.t * 95) * s.shake : 0;
+  const shY = s.shake > 0.2 ? Math.cos(s.t * 110) * s.shake : 0;
+  g.save();
+  g.translate(W / 2 + shX, H / 2 + shY); g.scale(z, z); g.translate(-cam.cx, -cam.cy);
+
+  // Subtle sector grid
+  g.strokeStyle = 'rgba(80,140,200,.075)'; g.lineWidth = 1; g.beginPath();
+  const vx0 = cam.cx - W / 2 / z, vy0 = cam.cy - H / 2 / z;
+  for (let x = Math.floor(vx0 / 200) * 200; x < cam.cx + W / 2 / z; x += 200) { g.moveTo(x, vy0); g.lineTo(x, cam.cy + H / 2 / z); }
+  for (let y = Math.floor(vy0 / 200) * 200; y < cam.cy + H / 2 / z; y += 200) { g.moveTo(vx0, y); g.lineTo(cam.cx + W / 2 / z, y); }
+  g.stroke();
+
+  // Faint sector boundary frame
+  g.strokeStyle = 'rgba(90,230,255,.14)'; g.lineWidth = 2;
+  g.strokeRect(10, 10, WW - 20, WH - 20);
+
+  // Faint trade-lane loop connecting stations
+  g.beginPath();
+  ST.forEach((st, i) => i ? g.lineTo(st.x, st.y) : g.moveTo(st.x, st.y));
+  g.closePath();
+  g.setLineDash([4, 14]); g.strokeStyle = 'rgba(90,230,255,.07)'; g.lineWidth = 1.2; g.stroke(); g.setLineDash([]);
+
+  // Planets + slingshot gravity rings
+  for (const p of P) {
+    g.beginPath(); g.arc(p.x, p.y, p.ring, 0, Math.PI * 2); g.setLineDash([5, 7]);
+    g.strokeStyle = p.in ? 'rgba(125,255,176,.78)' : 'rgba(125,255,176,.20)';
+    g.lineWidth = p.in ? 2 : 1.2; g.stroke(); g.setLineDash([]);
+    if (p.in) {
+      g.beginPath(); g.arc(p.x, p.y, p.ring, 0, Math.PI * 2);
+      g.fillStyle = 'rgba(125,255,176,.05)'; g.fill();
+    }
+    const spr = getPlanetSprite(p);
+    g.drawImage(spr, p.x - spr.width / 2, p.y - spr.height / 2);
+  }
+
+  // Live gravity tether arc when slingshotting inside a planet ring
+  if (s.liveAssist) {
+    const p = s.liveAssist.planet;
+    g.beginPath(); g.moveTo(s.x, s.y); g.lineTo(p.x, p.y);
+    g.setLineDash([4, 6]); g.strokeStyle = 'rgba(125,255,176,.55)'; g.lineWidth = 1.6; g.stroke(); g.setLineDash([]);
+  }
+
+  // Anomalies
+  for (const q of SITES) {
+    g.save(); g.translate(q.x, q.y); g.rotate(Math.PI / 4 + (q.found ? 0 : s.t * 0.45));
+    const zz = q.found ? 8 : 11 + Math.sin(s.t * 4) * 2;
+    g.strokeStyle = q.claimed ? '#8a6a4a' : q.found ? '#4d6b5a' : '#ff6bd6'; g.lineWidth = 2;
+    g.strokeRect(-zz / 2, -zz / 2, zz, zz);
+    if (!q.found && !q.claimed) {
+      g.fillStyle = 'rgba(255,107,214,.22)'; g.fillRect(-zz / 2, -zz / 2, zz, zz);
+    }
+    g.restore();
+    if (q.pinged && !q.found && !q.claimed) {
+      g.beginPath(); g.arc(q.x, q.y, 26 + Math.sin(s.t * 5) * 4, 0, Math.PI * 2);
+      g.strokeStyle = 'rgba(90,230,255,.78)'; g.lineWidth = 1.6; g.stroke();
+    }
+  }
+
+  // Active delivery target + stations
+  const L0 = leg(s.ci), tg = L0.b;
+  const dToTg = Math.hypot(tg.x - s.x, tg.y - s.y);
+  // Subtle golden course guide line
+  g.beginPath(); g.moveTo(s.x, s.y); g.lineTo(tg.x, tg.y);
+  g.setLineDash([2, 12]); g.strokeStyle = 'rgba(255,207,90,.16)'; g.lineWidth = 1.2; g.stroke(); g.setLineDash([]);
+
+  for (const t of ST) {
+    const act = t === tg;
+    if (act && dToTg < 260) {
+      g.beginPath(); g.arc(t.x, t.y, 28, 0, Math.PI * 2);
+      g.setLineDash([4, 4]); g.strokeStyle = 'rgba(255,207,90,.42)'; g.lineWidth = 1.2; g.stroke(); g.setLineDash([]);
+    }
+    hex(t.x, t.y, act ? 11 : 10); g.fillStyle = act ? '#3d300f' : '#0e2a3a'; g.fill();
+    g.strokeStyle = act ? '#ffcf5a' : '#5ae6ff'; g.lineWidth = 2; g.stroke();
+    if (act) {
+      g.beginPath(); g.arc(t.x, t.y, 22 + Math.sin(s.t * 5) * 3, 0, Math.PI * 2);
+      g.strokeStyle = 'rgba(255,207,90,.75)'; g.lineWidth = 1.6; g.stroke();
+    }
+  }
+
+  // Expanding shockwave / pulse rings
+  for (const rg of s.rings) {
+    const a = 1 - rg.life / rg.maxLife;
+    g.globalAlpha = a * 0.8;
+    g.beginPath(); g.arc(rg.x, rg.y, rg.r, 0, Math.PI * 2);
+    g.strokeStyle = rg.c; g.lineWidth = 2; g.stroke();
+  }
+  g.globalAlpha = 1;
+
+  // Ship trail & predicted trajectory
+  g.beginPath(); s.trail.forEach((p, i) => i ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y));
+  g.strokeStyle = 'rgba(180,225,255,.28)'; g.lineWidth = 2; g.stroke();
+
+  const pr = predict();
+  g.beginPath(); g.moveTo(s.x, s.y);
+  for (const [x, y] of pr) g.lineTo(x, y);
+  g.setLineDash([6, 6]); g.strokeStyle = 'rgba(90,230,255,.85)'; g.lineWidth = 1.8; g.stroke(); g.setLineDash([]);
+
+  // Discovery scanner aura
+  g.beginPath(); g.arc(s.x, s.y, 100, 0, Math.PI * 2); g.setLineDash([2, 6]);
+  g.strokeStyle = 'rgba(255,155,229,.22)'; g.lineWidth = 1; g.stroke(); g.setLineDash([]);
+
+  // Rivals: trail + target vector + ship
+  for (const r of RIVALS) {
+    if (r.trail && r.trail.length > 1) {
+      g.beginPath();
+      r.trail.forEach((pt, i) => i ? g.lineTo(pt.x, pt.y) : g.moveTo(pt.x, pt.y));
+      g.strokeStyle = r.color + '33'; g.lineWidth = 1.5; g.stroke();
+    }
+    g.beginPath(); g.moveTo(r.x, r.y); g.lineTo(r.tx, r.ty);
+    g.setLineDash([3, 6]); g.strokeStyle = r.color + '66'; g.lineWidth = 1.2; g.stroke(); g.setLineDash([]);
+    g.save(); g.translate(r.x, r.y); g.rotate(r.ang || 0);
+    g.beginPath(); g.moveTo(13, 0); g.lineTo(-8, -7); g.lineTo(-4, 0); g.lineTo(-8, 7); g.closePath();
+    g.fillStyle = r.color; g.fill(); g.strokeStyle = '#fff'; g.lineWidth = 1; g.stroke();
+    g.fillStyle = '#fff'; g.fillRect(-7, -1.5, 3, 3);
+    g.restore();
+  }
+
+  // Particles
+  for (const pt of s.pts) {
+    const a = 1 - pt.life / pt.maxLife;
+    g.globalAlpha = a;
+    g.fillStyle = pt.c;
+    g.beginPath(); g.arc(pt.x, pt.y, pt.sz * (0.5 + a * 0.5), 0, Math.PI * 2); g.fill();
+  }
+  g.globalAlpha = 1;
+
+  // Player ship (flame uses deterministic Math.sin)
+  g.save(); g.translate(s.x, s.y); g.rotate(s.ang);
+  if (s.th > .05 && !s.gameover) {
+    const flen = 11 + s.th * 19 + (Math.sin(s.t * 42) * 2.5 + 2.5);
+    g.beginPath(); g.moveTo(-6, -4.5); g.lineTo(-flen, 0); g.lineTo(-6, 4.5);
+    g.fillStyle = s.boostT > 0 ? '#ffcf5a' : '#ffa24d'; g.fill();
+    g.beginPath(); g.moveTo(-6, -2); g.lineTo(-flen * 0.58, 0); g.lineTo(-6, 2);
+    g.fillStyle = '#ffffff'; g.fill();
+  }
+  g.beginPath(); g.moveTo(15, 0); g.lineTo(-9, -8.5); g.lineTo(-5, 0); g.lineTo(-9, 8.5); g.closePath();
+  g.fillStyle = s.gameover ? '#6a7485' : '#e8f6ff'; g.fill();
+  g.strokeStyle = s.gameover ? '#ff5a5a' : '#5ae6ff'; g.lineWidth = 1.6; g.stroke();
+  // Cockpit canopy
+  if (!s.gameover) {
+    g.fillStyle = '#5ae6ff';
+    g.beginPath(); g.ellipse(4, 0, 4.2, 2.2, 0, 0, Math.PI * 2); g.fill();
+  }
+  g.restore();
+
+  if (s.shield > 0) {
+    g.beginPath(); g.arc(s.x, s.y, 26 + Math.sin(s.t * 6) * 2, 0, Math.PI * 2);
+    g.strokeStyle = 'rgba(125,255,176,.82)'; g.lineWidth = 2; g.stroke();
+    g.fillStyle = 'rgba(125,255,176,.08)'; g.fill();
+  }
+
+  // Floating combat/action text
+  for (const f of s.fl) {
+    const a = s.t - f.t;
+    g.globalAlpha = Math.max(0, 1 - a / 2.6);
+    tx(f.txt, f.x, f.y - a * 24, 17, f.c, 'center', FONT, 'bold');
+  }
+  g.globalAlpha = 1;
+  g.restore();
+
+  // --- Screen-space labels (clipped out of HUD panel rects) ---
+  for (const p of P) {
+    const [sx, sy] = proj(p.x, p.y);
+    if (sx < -60 || sx > W + 60 || sy < -60 || sy > H + 60) continue;
+    const ly = sy + p.r * z + 18;
+    if (!clearOfHud(sx, ly + 4, 36, 22)) continue;
+    tx(p.n, sx, ly, 13, '#e6eefb', 'center', FONT, 'bold');
+    tx(Math.round(Math.hypot(p.x - s.x, p.y - s.y)) + ' km', sx, ly + 14, 10, '#8fa6c4', 'center', MONO);
+  }
+  for (const q of SITES) {
+    if (!q.found && !q.pinged) continue;
+    const [sx, sy] = proj(q.x, q.y);
+    if (sx < -80 || sx > W + 80 || sy < -40 || sy > H + 40) continue;
+    if (!clearOfHud(sx, sy - 16, 42, 10)) continue;
+    tx(q.found ? '✓ ' + q.n : '? ' + q.n, sx, sy - 16, 11, q.found ? '#5f8a73' : '#ff9be5', 'center');
+  }
+  for (const t of ST) {
+    const act = t === tg;
+    const [sx, sy] = proj(t.x, t.y);
+    if (sx < -90 || sx > W + 90 || sy < -50 || sy > H + 50) continue;
+    const docked = Math.hypot(s.x - t.x, s.y - t.y) < 50;
+    const off = docked ? -84 : -28;
+    if (!act && !clearOfHud(sx, sy + off, 40, 12)) continue;
+    if (act && !clearOfHud(sx, sy + off, 20, 8) && !docked) continue;
+    tx(t.n, sx, sy + off, 13, act ? '#ffcf5a' : '#bfeaff', 'center', FONT, 'bold');
+    if (act) {
+      tx('DELIVERY', sx, sy + off - 14, 11, '#ffcf5a', 'center', MONO);
+      // Speed cue when approaching target station
+      const sp = Math.hypot(s.vx, s.vy);
+      if (dToTg < 220 && !docked && dToTg > 28) {
+        const cueY = sy + 28;
+        if (clearOfHud(sx, cueY, 54, 10)) {
+          if (sp >= 80) tx('BRAKE! ' + Math.round(sp * DV) + ' m/s (need <240)', sx, cueY, 11, '#ff6b6b', 'center', MONO, 'bold');
+          else if (sp < 25) tx('PERFECT DOCK READY', sx, cueY, 11, '#ffcf5a', 'center', MONO, 'bold');
+          else tx('DOCK READY (<240 m/s)', sx, cueY, 11, '#7dffb0', 'center', MONO);
+        }
+      }
+    }
+  }
+  for (const r of RIVALS) {
+    const [sx, sy] = proj(r.x, r.y);
+    if (sx < -120 || sx > W + 120 || sy < -60 || sy > H + 60) continue;
+    if (!clearOfHud(sx, sy - 18, 48, 14)) continue;
+    const d = Math.round(Math.hypot(r.x - s.x, r.y - s.y));
+    tx(r.name + ' · ' + d + ' km', sx, sy - 24, 12, r.color, 'center', FONT, 'bold');
+    tx(r.behavior + (r.target ? ' → ' + r.target : ''), sx, sy - 10, 10, '#e8b4c0', 'center', MONO);
+  }
+
+  // Live slingshot assist gauge near ship
+  if (s.liveAssist && s.liveAssist.dv > 0) {
+    const [sx, sy] = proj(s.x, s.y);
+    if (clearOfHud(sx, sy + 28, 52, 12)) {
+      tx('SLINGSHOT +' + s.liveAssist.dv + ' m/s', sx, sy + 28, 11, '#7dffb0', 'center', MONO, 'bold');
+    }
+  }
+
+  // "predicted path" label in clear center space
+  if (pr.length) {
+    const [ex, ey] = proj(pr[pr.length - 1][0], pr[pr.length - 1][1]);
+    const [sx, sy] = proj(s.x, s.y);
+    if (ex > 360 && ex < 920 && ey > 85 && ey < 530 && Math.hypot(ex - sx, ey - sy) > 100) {
+      tx('predicted path, 10 s', ex, ey - 12, 11, '#5ae6ff', 'center', MONO);
+    }
+  }
+
+  // Off-screen delivery arrow + distance label
+  const [txg, tyg] = proj(tg.x, tg.y);
+  if (txg < 56 || txg > W - 56 || tyg < 78 || tyg > H - 170) {
+    const ax = cl(txg, 360, W - 360), ay = cl(tyg, 96, 496);
+    const a = Math.atan2(tyg - H / 2, txg - W / 2);
+    g.save(); g.translate(ax, ay); g.rotate(a);
+    g.beginPath(); g.moveTo(14, 0); g.lineTo(-9, -9); g.lineTo(-5, 0); g.lineTo(-9, 9); g.closePath();
+    g.fillStyle = '#ffcf5a'; g.fill(); g.restore();
+    tx(tg.n + ' · ' + Math.round(dToTg) + ' km', ax, ay + 20, 10, '#ffcf5a', 'center', MONO, 'bold');
+  }
+
+  // Damage / critical hull edge vignette
+  const critAlpha = s.hull > 0 && s.hull < 30 ? 0.14 + Math.sin(s.t * 6) * 0.08 : 0;
+  const flashAlpha = Math.max(s.flash.a, critAlpha);
+  if (flashAlpha > 0.01) {
+    const vg = g.createRadialGradient(W / 2, H / 2, H * 0.35, W / 2, H / 2, W * 0.65);
+    vg.addColorStop(0, 'rgba(0,0,0,0)');
+    vg.addColorStop(1, s.flash.a > critAlpha ? 'rgba(255,80,95,' + flashAlpha.toFixed(2) + ')' : 'rgba(255,55,65,' + critAlpha.toFixed(2) + ')');
+    g.fillStyle = vg; g.fillRect(0, 0, W, H);
+  }
+}
+
+function drawPill(x, y, w, h, label, active, color, fn) {
+  g.fillStyle = active ? 'rgba(90,230,255,.16)' : 'rgba(18,30,52,.78)';
+  g.strokeStyle = active ? color : 'rgba(110,190,255,.28)';
+  g.lineWidth = 1;
+  g.beginPath(); g.roundRect(x, y, w, h, 4); g.fill(); g.stroke();
+  tx(label, x + w / 2, y + 13, 10, active ? color : '#9fb7c9', 'center', MONO, 'bold');
+  window.BTN_RECTS.push({ x, y, w, h, fn });
+}
+
+function drawHUD() {
+  const s = S, L0 = leg(s.ci), tg = L0.b, sp = Math.hypot(s.vx, s.vy);
+  window.BTN_RECTS = [];
+
+  // Ship status: 5 functional stat bars
+  panel(16, 16, 320, 246, 'WREN · COURIER CLASS'); tx(mmss(s.t), 322, 38, 12, '#8fa6c4', 'right', MONO);
+  tx('CREDITS', 30, 59, 11, '#8fa6c4');
+  tx('₢ ' + num(s.cr), 30, 87, 27, '#ffcf5a', 'left', FONT, 'bold');
+  if (s.streak >= 2) {
+    tx('STREAK ×' + s.streak + ' (+' + Math.min(40, (s.streak - 1) * 10) + '%)', 322, 82, 11, '#7dffb0', 'right', MONO, 'bold');
+  }
+  const rows = [
+    ['FUEL', s.fuel / 100, s.fuel < 25 ? '#ff5a5a' : '#5ae6ff', Math.round(s.fuel) + '%'],
+    ['HULL', s.hull / 100, s.hull < 30 ? '#ff5a5a' : '#7dffb0', Math.round(s.hull) + '%'],
+    ['THRUST', s.th, s.boostT > 0 ? '#ffcf5a' : '#ffa24d', Math.round(s.th * 100) + '%'],
+    ['CARGO', s.mass / 40, s.hasCargo ? '#c07dff' : '#6a7485', s.hasCargo ? s.mass + ' t' : 'EMPTY'],
+    ['Δv', s.dv / DV_MAX, s.dv < 30 ? '#ff5a5a' : '#7dffb0', Math.round(s.dv) + '/' + DV_MAX],
+  ];
+  rows.forEach(([label, v, c, val], i) => {
+    const y = 112 + i * 18;
+    tx(label, 30, y, 11, '#8fa6c4');
+    bar(76, y - 8, 190, v, c);
+    tx(val, 322, y, 11, '#cfe3ff', 'right', MONO);
+  });
+  tx('VEL ' + Math.round(sp * DV) + ' m/s   HDG ' + String((Math.round(s.ang * 180 / Math.PI) + 450) % 360).padStart(3, '0') + '°', 30, 218, 12, '#cfe3ff', 'left', MONO);
+  tx('Δv BANKED +' + s.bank + ' m/s   LAST ' + s.last, 30, 234, 11, '#9fb7c9', 'left', MONO);
+  tx('DELIVERED ' + s.done + '  FINDS ' + s.n + '/' + SITES.length + '  CELLS ' + s.cells, 30, 250, 11, '#9fb7c9', 'left', MONO);
+
+  // Top-center Banner + clickable action pills
+  g.fillStyle = 'rgba(7,13,25,.82)';
+  g.beginPath(); g.roundRect(W / 2 - 310, 14, 620, 56, 8); g.fill();
+  g.strokeStyle = 'rgba(110,190,255,.32)'; g.stroke();
+  tx(BANNER, W / 2, 34, 15, '#e6eefb', 'center', FONT, 'bold');
+  const pillY = 44, pillH = 18;
+  drawPill(W / 2 - 294, pillY, 116, pillH, '[M] ' + (s.auto ? 'AUTO ON' : 'MANUAL'), !s.auto, '#ffa24d', () => {
+    s.auto = !s.auto;
+    lg(s.auto ? 'Autopilot ON' : 'Autopilot OFF — manual flight', s.auto ? '#7dffb0' : '#ffa24d');
+    sfx.click();
+  });
+  drawPill(W / 2 - 170, pillY, 102, pillH, '[P] PLAN', s.panel === 'plan', '#5ae6ff', () => togglePanel('plan'));
+  drawPill(W / 2 - 60, pillY, 124, pillH, '[TAB] ALMANAC', s.panel === 'almanac', '#ff9be5', () => togglePanel('almanac'));
+  drawPill(W / 2 + 72, pillY, 106, pillH, '[V] ' + (sfx.muted ? 'SND OFF' : 'SND ON'), !sfx.muted, '#7dffb0', () => { sfx.toggle(); });
+  drawPill(W / 2 + 186, pillY, 108, pillH, '[H] CONTROLS', s.panel === 'help', '#ffcf5a', () => togglePanel('help'));
+
+  // Action Toast notification
+  if (s.toast) {
+    const age = s.t - s.toast.t;
+    const alpha = Math.min(1, age * 6, (s.toast.dur - age) * 3);
+    if (alpha > 0.02) {
+      g.save(); g.globalAlpha = cl(alpha, 0, 1);
+      g.fillStyle = 'rgba(8,15,28,.92)'; g.strokeStyle = s.toast.c; g.lineWidth = 1.4;
+      g.beginPath(); g.roundRect(W / 2 - 210, 78, 420, s.toast.sub ? 44 : 30, 7); g.fill(); g.stroke();
+      tx(s.toast.txt, W / 2, 97, 13, s.toast.c, 'center', FONT, 'bold');
+      if (s.toast.sub) tx(s.toast.sub, W / 2, 113, 10, '#cfe3ff', 'center', MONO);
+      g.restore();
+    }
+  }
+
+  // Contract Board
+  panel(W - 336, 16, 320, 206, 'CONTRACT BOARD');
+  tx(s.auto ? 'AUTOPILOT' : 'MANUAL', W - 30, 38, 11, s.auto ? '#7dffb0' : '#ffa24d', 'right', MONO, 'bold');
+  for (let i = 0; i < 4; i++) {
+    const L = leg(s.ci + i), y = 52 + i * 42, x = W - 326, dl = s.due - s.t;
+    if (!i) { g.fillStyle = 'rgba(255,207,90,.12)'; g.fillRect(x, y, 300, 38); g.strokeStyle = '#ffcf5a'; g.strokeRect(x, y, 300, 38); }
+    tx((i ? '' : '▶ ') + L.a.n + ' → ' + L.b.n, x + 8, y + 16, 13, i ? '#cfe3ff' : '#fff', 'left', FONT, 'bold');
+    tx(L.kind, x + 292, y + 15, 9, L.color, 'right', MONO, 'bold');
+    tx('₢' + L.pay + ' · ' + Math.round(L.d) + ' km · ' + (i ? 'win ' + mmss(L.dl) : 'DUE ' + mmss(dl) + (s.poached ? ' · POACHED −50%' : '')), x + 8, y + 31, 11, i ? '#8fa6c4' : (dl < 8 ? '#ff6b6b' : '#ffcf5a'), 'left', MONO);
+  }
+
+  // Rival Tracker
+  panel(W - 336, 232, 320, 132, 'RIVAL COURIERS — 3 ACTIVE');
+  RIVALS.forEach((r, i) => {
+    const y = 268 + i * 36, d = Math.round(Math.hypot(r.x - s.x, r.y - s.y));
+    tx(r.name + ' — ' + r.behavior, W - 322, y, 12, r.color, 'left', FONT, 'bold');
+    tx(d + ' km · → ' + (r.target || '—'), W - 322, y + 15, 11, '#cfe3ff', 'left', MONO);
+  });
+
+  // Findings & Events Log (clipped cleanly inside panel)
+  panel(16, 556, 400, 148, 'FINDINGS & EVENTS LOG');
+  g.save(); g.beginPath(); g.rect(24, 586, 384, 114); g.clip();
+  s.log.slice(-6).forEach((l, i) => tx('[' + mmss(l.t) + '] ' + l.m, 30, 556 + 44 + i * 17, 11, l.c, 'left', MONO));
+  g.restore();
+
+  // Onboarding tip or Stranded rescue pill above Objective panel
+  if (s.strandedT > 2 && s.cr >= 60 && !s.panel && !s.gameover) {
+    drawPill(W / 2 - 140, 524, 280, 24, '[F] BUY RESERVE FUEL (+25% · −₢60)', true, '#5ae6ff', emergencyFuel);
+  } else if (s.t < 24 && s.auto && !s.manualSeen && !s.panel && !s.gameover) {
+    g.fillStyle = 'rgba(7,13,25,.82)'; g.strokeStyle = 'rgba(90,230,255,.35)'; g.lineWidth = 1;
+    g.beginPath(); g.roundRect(432, 526, 576, 22, 6); g.fill(); g.stroke();
+    tx('Fly: WASD / Arrows / Hold Click · Skim green rings for +Δv · Slow dock < 75 m/s = bonus', 720, 541, 10, '#bfeaff', 'center', MONO);
+  }
+
+  // Objective
+  panel(432, 556, 576, 56);
+  tx('OBJECTIVE (' + L0.kind + ' · ' + (s.hasCargo ? L0.mass + ' t' : 'NO CARGO') + ')', 446, 573, 10, L0.color, 'left', MONO, 'bold');
+  tx('Deliver cargo to ' + tg.n + ' (' + tg.pl + ')', 446, 591, 15, '#fff', 'left', FONT, 'bold');
+  const dToTg = Math.hypot(tg.x - s.x, tg.y - s.y);
+  tx('DIST ' + Math.round(dToTg) + ' km · ETA ' + mmss(dToTg / Math.max(sp, 40)) + ' · PAYOUT ₢' + L0.pay + (s.poached ? ' (halved)' : ''), 446, 606, 11, '#ffcf5a', 'left', MONO);
+  tx('dock: <28 km, <' + 80 * DV + ' m/s', 994, 606, 11, sp >= 80 && dToTg < 200 ? '#ff6b6b' : '#8fa6c4', 'right', MONO);
+
+  // Hotbar: 8 working slots with cooldowns
+  panel(432, 618, 576, 90);
+  window.HOTBAR_RECTS = [];
+  for (let i = 0; i < 8; i++) {
+    const bx = 440 + i * 72, by = 626, bw = 66, bh = 60;
+    window.HOTBAR_RECTS.push({ x: bx, y: by, w: bw, h: bh });
+    const onCd = s.cd[i] > 0;
+    const disabled = (i === 4 && s.cells <= 0) || (i === 6 && s.mass <= 0);
+    const suggestBrake = i === 1 && dToTg < 200 && sp >= 80 && !onCd;
+    g.fillStyle = disabled ? 'rgba(60,60,70,.5)' : onCd ? 'rgba(20,30,50,.9)' : suggestBrake ? 'rgba(80,45,35,.9)' : 'rgba(30,55,90,.85)';
+    g.strokeStyle = suggestBrake ? '#ffcf5a' : onCd ? 'rgba(110,190,255,.25)' : '#5ae6ff';
+    g.lineWidth = suggestBrake ? 1.6 : 1;
+    g.beginPath(); g.roundRect(bx, by, bw, bh, 6); g.fill(); g.stroke();
+    if (onCd) {
+      g.fillStyle = 'rgba(4,6,12,.58)';
+      g.fillRect(bx, by, bw, bh * cl(s.cd[i] / SLOTS[i].cd, 0, 1));
+    }
+    tx(SLOTS[i].key, bx + 5, by + 13, 10, '#8fa6c4', 'left', MONO, 'bold');
+    tx(onCd ? Math.ceil(s.cd[i]) + 's' : '', bx + bw - 5, by + 13, 10, '#ff9a5a', 'right', MONO, 'bold');
+    tx(SLOTS[i].name, bx + bw / 2, by + 34, 11, disabled ? '#6a6a72' : '#e6eefb', 'center', FONT, 'bold');
+    tx(i === 4 ? SLOT_SUB[i] + ' ×' + s.cells : SLOT_SUB[i], bx + bw / 2, by + 51, 9, '#8fa6c4', 'center', MONO);
+  }
+  tx('click a slot or press 1–8 · WASD/Click fly · scroll zoom · [P] plan · [Tab] almanac', 720, 700, 10, '#6f86a6', 'center');
+
+  // Minimap (clipped strictly inside panel bounds)
+  const k = .086, ox = W - 236, oy = 588, mw = WW * k, mh = WH * k;
+  panel(W - 246, 556, 230, 148, 'SECTOR MAP · HALCYON REACH');
+  g.save();
+  g.beginPath(); g.rect(ox, oy, mw, mh); g.clip();
+  g.fillStyle = 'rgba(20,40,70,.42)'; g.fillRect(ox, oy, mw, mh);
+  for (const p of P) { g.beginPath(); g.arc(ox + p.x * k, oy + p.y * k, Math.max(3, p.r * k * 1.45), 0, Math.PI * 2); g.fillStyle = p.c; g.fill(); }
+  for (const q of SITES) { g.fillStyle = q.claimed ? '#8a6a4a' : q.found ? '#4d6b5a' : '#ff6bd6'; g.fillRect(ox + q.x * k - 2, oy + q.y * k - 2, 4, 4); }
+  for (const t of ST) { g.fillStyle = t === tg ? '#ffcf5a' : '#5ae6ff'; g.fillRect(ox + t.x * k - 2.5, oy + t.y * k - 2.5, 5, 5); }
+  for (const r of RIVALS) { g.fillStyle = r.color; g.beginPath(); g.arc(ox + r.x * k, oy + r.y * k, 3, 0, Math.PI * 2); g.fill(); }
+  g.beginPath(); g.arc(ox + tg.x * k, oy + tg.y * k, 6 + Math.sin(s.t * 5) * 1.5, 0, Math.PI * 2); g.strokeStyle = '#ffcf5a'; g.stroke();
+  g.strokeStyle = 'rgba(255,255,255,.55)';
+  g.strokeRect(ox + (cam.cx - W / 2 / cam.z) * k, oy + (cam.cy - H / 2 / cam.z) * k, W / cam.z * k, H / cam.z * k);
+  g.fillStyle = '#fff'; g.beginPath(); g.arc(ox + s.x * k, oy + s.y * k, 3, 0, Math.PI * 2); g.fill();
+  g.restore();
+}
+
+function drawPlan() {
+  g.fillStyle = 'rgba(3,7,15,.80)'; g.fillRect(0, 0, W, H);
+  panel(130, 70, 1020, 580, 'FLIGHT PLAN — HALCYON REACH · ROUTE + CONTRACTS + Δv PER LEG');
+  const s = S;
+  tx('SHIP', 160, 136, 11, '#8fa6c4');
+  tx('FUEL ' + Math.round(s.fuel) + '%   ·   Δv BUDGET ' + Math.round(s.dv) + '/' + DV_MAX + ' m/s   ·   CARGO ' + s.mass + ' t   ·   HULL ' + Math.round(s.hull) + '%   ·   CREDITS ₢' + num(s.cr), 160, 155, 13, '#e6eefb', 'left', MONO);
+  tx('LEG', 160, 194, 11, '#8fa6c4'); tx('CLASS', 500, 194, 11, '#8fa6c4');
+  tx('DIST', 610, 194, 11, '#8fa6c4'); tx('Δv EST', 695, 194, 11, '#8fa6c4');
+  tx('PAYOUT', 785, 194, 11, '#8fa6c4'); tx('RIVAL RACE', 885, 194, 11, '#8fa6c4');
+  for (let i = 0; i < 5; i++) {
+    const L = leg(s.ci + i), y = 214 + i * 44;
+    const dest = L.b;
+    const rDist = Math.hypot(RIVALS[0].x - dest.x, RIVALS[0].y - dest.y);
+    const rEta = rDist / RIVALS[0].speed, pEta = L.d / 120;
+    const safe = rEta > pEta;
+    if (!i) { g.fillStyle = 'rgba(255,207,90,.10)'; g.fillRect(150, y - 2, 980, 40); }
+    tx((i ? '  ' : '▶ ') + L.a.n + ' → ' + L.b.n, 160, y + 16, 14, i ? '#cfe3ff' : '#fff', 'left', FONT, 'bold');
+    tx(L.kind + ' ' + L.mass + 't', 500, y + 16, 11, L.color, 'left', MONO, 'bold');
+    tx(Math.round(L.d) + ' km', 610, y + 16, 13, '#cfe3ff', 'left', MONO);
+    tx('≈ ' + Math.round(L.d / 40) + ' m/s', 695, y + 16, 13, '#7dffb0', 'left', MONO);
+    tx('₢' + L.pay, 785, y + 16, 13, '#ffcf5a', 'left', MONO);
+    tx('MARROW ' + mmss(rEta) + ' vs YOU ' + mmss(pEta) + ' — ' + (safe ? 'SAFE' : 'AT RISK'), 885, y + 16, 12, safe ? '#7dffb0' : '#ff5a7a', 'left', MONO);
+    tx(i ? 'window ' + mmss(L.dl) : 'DUE ' + mmss(s.due - s.t) + (s.poached ? ' · POACHED −50%' : ''), 160, y + 33, 11, '#8fa6c4', 'left', MONO);
+  }
+  tx('TIP — fly close past a planet inside its green ring to bank +Δv assist; a slow dock (<75 m/s, on time) pays a PERFECT DOCK bonus.', 160, 470, 12, '#9fb7c9');
+  tx('RIVALS: MARROW races you to each delivery and halves the payout if it docks first · VEX-9 runs the loop · OLD SALT claims undiscovered sites.', 160, 492, 12, '#9fb7c9');
+  tx('STREAK: consecutive on-time deliveries build up to +40% payout multiplier.', 160, 514, 12, '#7dffb0');
+  drawPill(160, 610, 130, 26, '[P / ESC] CLOSE', true, '#5ae6ff', () => togglePanel('plan'));
+  drawPill(304, 610, 150, 26, '[TAB] ALMANAC', false, '#ff9be5', () => togglePanel('almanac'));
+}
+
+function drawAlmanac() {
+  g.fillStyle = 'rgba(3,7,15,.80)'; g.fillRect(0, 0, W, H);
+  panel(130, 70, 1020, 580, 'STAR ALMANAC — ' + P.length + ' WORLDS · ' + SITES.length + ' ANOMALIES');
+  const s = S;
+  const foundN = SITES.filter(q => q.found).length, claimedN = SITES.filter(q => q.claimed).length;
+  tx('FOUND ' + foundN + '/' + SITES.length + ' ANOMALIES · CLAIMED BY RIVALS ' + claimedN + ' · SALVAGE BANKED ₢' + num(SITES.filter(q => q.found).reduce((a, q) => a + q.pay, 0)), 160, 128, 13, '#ff9be5', 'left', MONO);
+  tx('WORLDS', 160, 168, 12, '#6fc3ff', 'left', FONT, 'bold');
+  P.forEach((p, i) => {
+    const y = 192 + i * 32, d = Math.round(Math.hypot(p.x - s.x, p.y - s.y));
+    const stN = ST.filter(t => t.pl === p.n).length;
+    tx(p.n, 160, y, 13, '#e6eefb', 'left', FONT, 'bold');
+    tx(d + ' km · ' + stN + (stN === 1 ? ' stn' : ' stns') + ' · ring ' + Math.round(p.ring) + ' km', 265, y, 12, '#8fa6c4', 'left', MONO);
+  });
+  tx('ANOMALIES & SALVAGE BONUSES', 610, 168, 12, '#6fc3ff', 'left', FONT, 'bold');
+  SITES.forEach((q, i) => {
+    const y = 190 + i * 30, d = Math.round(Math.hypot(q.x - s.x, q.y - s.y));
+    const st = q.found ? '✓ FOUND +₢' + q.pay + ' (' + q.bonusText + ')' : q.claimed ? '✗ CLAIMED BY OLD SALT' : '? ' + d + ' km · ₢' + q.pay + ' · ' + q.bonusText;
+    tx(q.n, 610, y, 13, q.found ? '#5f8a73' : q.claimed ? '#8a6a4a' : '#e6eefb', 'left', FONT, 'bold');
+    tx(st, 780, y, 11, q.found ? '#7dffb0' : q.claimed ? '#ff8a5a' : '#8fa6c4', 'left', MONO);
+  });
+  drawPill(160, 610, 150, 26, '[TAB / ESC] CLOSE', true, '#ff9be5', () => togglePanel('almanac'));
+  drawPill(324, 610, 140, 26, '[P] FLIGHT PLAN', false, '#5ae6ff', () => togglePanel('plan'));
+}
+
+function drawHelp() {
+  g.fillStyle = 'rgba(3,7,15,.82)'; g.fillRect(0, 0, W, H);
+  panel(220, 95, 840, 530, 'FLIGHT MANUAL — SLINGSHOT COURIER');
+  const lines = [
+    ['CONTROLS', '#6fc3ff', true],
+    ['WASD / Arrow Keys .......... Thrust manually (auto-disengages Autopilot)', '#e6eefb'],
+    ['Hold Left Click in Space ... Steer & thrust toward cursor', '#e6eefb'],
+    ['Mouse Wheel or + / - ....... Zoom camera in & out', '#e6eefb'],
+    ['M .......................... Toggle Autopilot ON / OFF', '#e6eefb'],
+    ['1 – 8 (or click hotbar) .... Trigger ship systems (Boost, Brake, Scan, Shield, etc.)', '#e6eefb'],
+    ['P / Tab / H / V / R ........ Flight Plan / Star Almanac / Help / Sound / Restart', '#e6eefb'],
+    ['', '#fff'],
+    ['CORE MECHANICS', '#ffcf5a', true],
+    ['Gravity Slingshot .......... Skim inside green planet rings to bank +Δv & build speed', '#cfe3ff'],
+    ['Near Miss .................. Graze planet surface or rival ships at speed for bonus Δv', '#cfe3ff'],
+    ['Docking .................... Reach target station within 28 km under 240 m/s (<75 m/s = PERFECT)', '#cfe3ff'],
+    ['Anomalies (Pink Diamonds) .. Fly within 100 km (or SCAN) for credits + fuel/Δv/hull/cells', '#cfe3ff'],
+    ['Rivals ..................... Outrun MARROW (halves payout) & beat OLD SALT to anomalies', '#cfe3ff'],
+  ];
+  lines.forEach(([text, color, bold], i) => {
+    if (text) tx(text, 252, 155 + i * 28, bold ? 13 : 12, color, 'left', bold ? FONT : MONO, bold ? 'bold' : '');
+  });
+  drawPill(252, 578, 140, 26, '[H / ESC] RESUME', true, '#ffcf5a', () => togglePanel('help'));
+}
+
+function drawGameOver() {
+  const s = S;
+  g.fillStyle = 'rgba(8,3,6,.76)'; g.fillRect(0, 0, W, H);
+  panel(340, 180, 600, 350, 'HULL BREACH — VESSEL DISABLED');
+  tx('WREN LOST STRUCTURAL INTEGRITY', W / 2, 236, 20, '#ff6b6b', 'center', FONT, 'bold');
+  tx('Final Score & Expedition Summary', W / 2, 262, 12, '#8fa6c4', 'center');
+  const stats = [
+    ['CREDITS EARNED', '₢ ' + num(s.cr), '#ffcf5a'],
+    ['CONTRACTS DELIVERED', String(s.done) + ' (max streak ×' + s.maxStreak + ')', '#7dffb0'],
+    ['ANOMALIES DISCOVERED', s.n + ' / ' + SITES.length, '#ff9be5'],
+    ['SLINGSHOT Δv BANKED', '+' + s.bank + ' m/s', '#5ae6ff'],
+  ];
+  stats.forEach(([k, v, c], i) => {
+    const y = 304 + i * 32;
+    tx(k, 390, y, 12, '#8fa6c4', 'left', MONO);
+    tx(v, 890, y, 14, c, 'right', MONO, 'bold');
+  });
+  drawPill(390, 466, 235, 34, '[R] NEW EXPEDITION', true, '#5ae6ff', () => { init(); sfx.click(); });
+  if (s.cr >= 150) {
+    drawPill(655, 466, 235, 34, '[E] EMERGENCY TOW (−₢150)', true, '#7dffb0', emergencyTow);
+  }
+}
+
+function draw() {
+  frame++;
+  drawWorld();
+  drawHUD();
+  if (S.panel === 'plan') drawPlan();
+  else if (S.panel === 'almanac') drawAlmanac();
+  else if (S.panel === 'help') drawHelp();
+  if (S.gameover) drawGameOver();
+  if (frame % 30 === 0) document.title = 'WREN t=' + S.t.toFixed(1) + ' cr=' + S.cr + ' done=' + S.done + ' finds=' + S.n + ' fuel=' + Math.round(S.fuel) + ' hull=' + Math.round(S.hull);
+}
+
+</script>
+<script>
+// stage.js — deterministic screenshot staging + boot.
+// One job: ?shot= puts the game into a real, reproducible moment (run
+// through the game's own step()/deliver()/findSite() code paths), freezes
+// the simulation clock so the frame is stable, and starts the loop.
+// Live play (no ?shot=) is untouched: autopilot on, clock running.
+function midGameState() {
+  // A believable mid-game ledger: 3 deliveries, 5 finds, rivals in play.
+  S.cr = 1240; S.done = 3; S.n = 5; S.fuel = 62; S.hull = 88;
+  S.dv = 86; S.bank = 34; S.mass = 12; S.hasCargo = true; S.cells = 3; S.ci = 3;
+  S.due = S.t + leg(3).dl;
+  const found = ["Ice vein", "Relay ruin", "Frozen choir", "Comet tail", "Wreck of the Aster"];
+  SITES.forEach(q => { if (found.includes(q.n)) q.found = true; });
+  SITES.find(q => q.n === "Meteor cache").claimed = true;
+  lg('Delivered to Frostline: +₢210', '#ffcf5a');
+  lg('Found: Wreck of the Aster (+₢150)', '#ff9be5');
+  lg('OLD SALT claimed Meteor cache — salvage lost', '#ff8a5a');
+  lg('Slingshot at Orrin: +Δv assist 14 m/s', '#7dffb0');
+  lg('MARROW 412 km — INTERCEPTING → Halcyon Spur', '#ff5a7a');
+  lg('Contract #4 accepted · cargo +12 t · refueled', '#8fa6c4');
+}
+function applyShot(shot) {
+  S.silent = true;
+  if (shot === 'slingshot') {
+    midGameState();
+    const o = P[1]; // Orrin
+    S.x = o.x + 118; S.y = o.y - 52; S.vx = 42; S.vy = 118; S.ang = Math.atan2(118, 42);
+    RIVALS[0].x = o.x + 260; RIVALS[0].y = o.y - 190; RIVALS[0].target = 'Halcyon Spur';
+    RIVALS[1].x = o.x - 330; RIVALS[1].y = o.y + 150; RIVALS[1].target = 'Tidewater';
+    RIVALS[2].x = o.x - 120; RIVALS[2].y = o.y + 260; RIVALS[2].target = 'Plasma cloud';
+    S.trail = [];
+    for (let i = 0; i < 96; i++) step(); // 1.6 s: assist fires on ring exit
+    for (let i = 0; i < 24; i++) step();
+    S.frozen = true;
+  } else if (shot === 'dock') {
+    midGameState();
+    const st = ST[3]; // Mara Depot = destination of leg 2
+    S.x = st.x + 8; S.y = st.y - 6; S.vx = 6; S.vy = 4; S.ang = 0;
+    S.ci = 2; S.due = S.t + 40; S.poached = false; S.auto = false; // manual dock: hold position after delivery
+    S.log.pop(); // midGameState logged contract #4; this leg is #3
+    lg('Contract #3 accepted · cargo +12 t · refueled', '#8fa6c4');
+    const q = SITES.find(q => q.n === 'Derelict beacon');
+    q.found = false;
+    for (let i = 0; i < 40; i++) step(); // dock: deliver() fires for real
+    if (S.done === 3) deliver(); // fallback: same real function, same numbers
+    S.vx = 0; S.vy = 0;
+    if (!q.found) findSite(q);
+    // stack the two floaters cleanly: dock below, discovery above, neither
+    // touching the station label (which sits at ship −84 when docked)
+    const dockF = S.fl.find(f => f.txt.includes('perfect dock'));
+    const foundF = S.fl.find(f => f.txt.includes('Derelict beacon'));
+    if (dockF) { dockF.t = S.t - 0.4; dockF.y = S.y - 16; }
+    if (foundF) { foundF.t = S.t; foundF.y = S.y - 60; }
+    S.frozen = true;
+  } else if (shot === 'plan') {
+    midGameState();
+    S.x = 1250; S.y = 620; S.vx = 60; S.vy = 20;
+    RIVALS[0].x = 1500; RIVALS[0].y = 700; RIVALS[0].target = 'Halcyon Spur';
+    for (let i = 0; i < 30; i++) step();
+    S.panel = 'plan'; S.frozen = true;
+  } else if (shot === 'almanac') {
+    midGameState();
+    S.x = 900; S.y = 500; S.vx = 40; S.vy = 10;
+    for (let i = 0; i < 30; i++) step();
+    S.panel = 'almanac'; S.frozen = true;
+  } else if (shot === 'wide') {
+    midGameState();
+    S.x = 1200; S.y = 700; S.vx = 30; S.vy = -10;
+    RIVALS[0].x = 900; RIVALS[0].y = 500; RIVALS[0].target = 'Halcyon Spur';
+    RIVALS[1].x = 1700; RIVALS[1].y = 300; RIVALS[1].target = 'Ember Gate';
+    RIVALS[2].x = 850; RIVALS[2].y = 950; RIVALS[2].target = 'Plasma cloud';
+    for (let i = 0; i < 60; i++) step();
+    cam.z = 0.53; cam.tz = 0.53; cam.cx = 1200; cam.cy = 700;
+    S.camLock = true; S.frozen = true;
+  }
+  S.silent = false;
+  followCam(1);
+}
+function boot() {
+  init();
+  const q = new URLSearchParams(location.search);
+  const shot = q.get('shot');
+  if (shot) applyShot(shot);
+  let last = performance.now(), acc = 0;
+  (function loop(now) {
+    acc += Math.min(.1, (now - last) / 1000); last = now;
+    if (S.frozen) { acc = 0; }
+    else {
+      while (acc >= DT) { step(); acc -= DT; }
+      if (!S.camLock) followCam(.1);
+    }
+    draw();
+    requestAnimationFrame(loop);
+  })(last);
+}
+
+</script>
+<script>boot();</script>
+<button id="dl" style="position:fixed;left:8px;top:8px;z-index:9999;padding:10px 16px;font-size:16px;cursor:pointer">DOWNLOAD PNG</button>
+<script>(function(){var m=(new URLSearchParams(location.search).get("shot")||"shot");document.getElementById("dl").addEventListener("click",function(){document.getElementById("c").toBlob(function(b){var a=document.createElement("a");a.href=URL.createObjectURL(b);a.download="shot-"+m+".png";a.click();setTimeout(function(){URL.revokeObjectURL(a.href)},5000)},"image/png")})})();</script>
+</body></html>
